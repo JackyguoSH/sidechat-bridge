@@ -174,7 +174,7 @@
     const label = node => (node.getAttribute('aria-label') || node.getAttribute('title') || node.textContent || '').replace(/\s+/g, ' ').trim();
     const visible = node => !!node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden' && !node.closest('[hidden],[aria-hidden="true"]');
     const upgrade = /^(升级订阅|升級訂閱|升级套餐|升級方案|升级方案|Upgrade(?: plan| subscription)?|Get Plus)$/i;
-    const close = /^(关闭|關閉|Close|Dismiss|关闭(?:升级|订阅|推广)(?:提示|横幅)?|Dismiss (?:upgrade|subscription|promotion)(?: banner| offer)?|Close (?:banner|promotion))$/i;
+    const close = /^(关闭|關閉|Close|Dismiss|关闭(?:升级|订阅|推广)(?:提示|提醒|横幅)?|Dismiss (?:upgrade|subscription|promotion)(?: banner| offer| reminder)?|Close (?:banner|promotion))$/i;
     for (const offer of document.querySelectorAll('button,a')) {
       if (!upgrade.test(label(offer)) || offer.closest(excluded) || !visible(offer)) continue;
       const box = offer.getBoundingClientRect();

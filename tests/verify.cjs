@@ -15,13 +15,13 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
   const relay=(msg,sender={})=>new Promise(resolve=>listener(msg,sender,resolve));
   const send=async(id,msg)=>pages.get(id).evaluate(msg=>new Promise(resolve=>{let replied=false;for(const fn of window.listeners)fn(msg,{},value=>{if(!replied){replied=true;resolve(value)}});if(!replied && !window.listeners.length)resolve(null)}),msg);
   const area=obj=>({get:async name=>({[name]:structuredClone(obj[name])}),set:async val=>Object.assign(obj,structuredClone(val)),remove:async name=>{for(const item of Array.isArray(name)?name:[name])delete obj[item]}});
-  const chrome={storage:{local:area(local),session:area(session)},runtime:{getManifest:()=>({version:'0.5.2'}),onInstalled:{addListener:fn=>installed=fn},onStartup:{addListener:fn=>startup=fn},onMessage:{addListener:fn=>listener=fn}},scripting:{executeScript:async({target,files})=>{injections.set(target.tabId,(injections.get(target.tabId)||0)+1);for(const name of files)await pages.get(target.tabId).addScriptTag({path:path.join(root,name)})}},tabs:{get:async id=>{if(!tabs.has(id))throw Error('closed');return info(id)},query:async query=>[...tabs.keys()].map(info).filter(tab=>(query.windowId===undefined||tab.windowId===query.windowId)&&tab.url.startsWith('https://chatgpt.com/')),sendMessage:send,update:async(id,change)=>{Object.assign(tabs.get(id),change);return info(id)},createSplit:async()=>{},onRemoved:{addListener:fn=>removed=fn},create:async properties=>{assert.ok(allowCreate,'must not create tabs without explicit action');newTabs++;creates.push(properties);const id=100+newTabs;await make(id,properties.url,targetHTML.replace('这里为什么要补零？',''),{windowId:properties.windowId,splitViewId:99,index:tabs.get(properties.splitWithTabId).index+1,bootstrap:false});tabs.get(properties.splitWithTabId).splitViewId=99;return info(id)},reload:async()=>{throw Error('must not reload live drafts')}}};
+  const chrome={storage:{local:area(local),session:area(session)},runtime:{getManifest:()=>({version:'0.5.3'}),onInstalled:{addListener:fn=>installed=fn},onStartup:{addListener:fn=>startup=fn},onMessage:{addListener:fn=>listener=fn}},scripting:{executeScript:async({target,files})=>{injections.set(target.tabId,(injections.get(target.tabId)||0)+1);for(const name of files)await pages.get(target.tabId).addScriptTag({path:path.join(root,name)})}},tabs:{get:async id=>{if(!tabs.has(id))throw Error('closed');return info(id)},query:async query=>[...tabs.keys()].map(info).filter(tab=>(query.windowId===undefined||tab.windowId===query.windowId)&&tab.url.startsWith('https://chatgpt.com/')),sendMessage:send,update:async(id,change)=>{Object.assign(tabs.get(id),change);return info(id)},createSplit:async()=>{},onRemoved:{addListener:fn=>removed=fn},create:async properties=>{assert.ok(allowCreate,'must not create tabs without explicit action');newTabs++;creates.push(properties);const id=100+newTabs;await make(id,properties.url,targetHTML.replace('这里为什么要补零？',''),{windowId:properties.windowId,splitViewId:99,index:tabs.get(properties.splitWithTabId).index+1,bootstrap:false});tabs.get(properties.splitWithTabId).splitViewId=99;return info(id)},reload:async()=>{throw Error('must not reload live drafts')}}};
   vm.runInNewContext(fs.readFileSync(path.join(root,'background.js'),'utf8'),{chrome,URL,Number,Promise,Date,setTimeout});
   async function make(id,url,html,extra={}){
    const page=await browser.newPage();pages.set(id,page);tabs.set(id,{id,url,index:id-1,windowId:1,splitViewId:-1,...extra});
    await page.route('https://chatgpt.com/**',route=>route.fulfill({contentType:'text/html; charset=utf-8',body:html}));
    await page.exposeFunction('relay',msg=>relay(msg,{tab:info(id)}));await page.goto(url);
-   await page.evaluate(()=>{window.listeners=[];window.nativeSends=0;window.__extensionVersion='0.5.2';document.querySelector('[data-testid="send-button"]')?.addEventListener('click',()=>window.nativeSends++);window.chrome={runtime:{id:'test-extension',getManifest:()=>({version:window.__extensionVersion}),sendMessage:msg=>window.relay(msg),onMessage:{addListener:fn=>window.listeners.push(fn),removeListener:fn=>{window.listeners=window.listeners.filter(item=>item!==fn)}}}}});
+   await page.evaluate(()=>{window.listeners=[];window.nativeSends=0;window.__extensionVersion='0.5.3';document.querySelector('[data-testid="send-button"]')?.addEventListener('click',()=>window.nativeSends++);window.chrome={runtime:{id:'test-extension',getManifest:()=>({version:window.__extensionVersion}),sendMessage:msg=>window.relay(msg),onMessage:{addListener:fn=>window.listeners.push(fn),removeListener:fn=>{window.listeners=window.listeners.filter(item=>item!==fn)}}}}});
    if(extra.bootstrap!==false)for(const name of ['bridge-core.js','dom-adapter.js','content.js'])await page.addScriptTag({path:path.join(root,name)});
    return page;
   }
@@ -139,7 +139,7 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
   await native.addScriptTag({path:path.join(root,'content.js')});
   assert.equal(await native.locator('#sidechat-bridge').count(),1);assert.equal(await native.locator('[data-sidechat-native-action]').count(),1);
   check('same-version reinjection does not duplicate the menu',()=>{});
-  await native.evaluate(()=>window.__extensionVersion='0.5.3');await native.addScriptTag({path:path.join(root,'content.js')});await select(native);
+  await native.evaluate(()=>window.__extensionVersion='0.5.4');await native.addScriptTag({path:path.join(root,'content.js')});await select(native);
   assert.equal(await native.locator('#sidechat-bridge').count(),1);assert.equal(await native.locator('[data-sidechat-native-action]').count(),1);
   assert.equal(await native.evaluate(()=>window.listeners.length),1);
   check('new-version injection disposes old listeners and UI',()=>{});
@@ -278,6 +278,9 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
   await promo.waitForFunction(()=>window.promoCloses===4);
   check('a flat native header with Share and More still closes only the adjacent promotion',()=>{});
 
+  await promo.evaluate(()=>{const bar=document.createElement('div');bar.id='real-header';bar.style.cssText='display:flex;align-items:center;height:36px';bar.innerHTML='<div style="height:34px"><div style="height:34px"><button>升级订阅</button><button aria-label="关闭升级提醒">×</button></div></div><button aria-label="分享">Share</button><button aria-label="更多">More</button>';bar.querySelector('[aria-label="关闭升级提醒"]').onclick=()=>{window.promoCloses++;bar.remove()};document.body.prepend(bar)});
+  await promo.waitForFunction(()=>window.promoCloses===5);
+  check('the real ChatGPT nested div toolbar and close-upgrade-reminder label are recognized',()=>{});
   console.log(`Completed ${passed} checks.`);
  }finally{await browser.close()}
 })().catch(error=>{console.error(error);process.exitCode=1});
