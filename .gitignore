@@ -1,0 +1,21 @@
+# Publish only maintained source, portable tests, and project documentation.
+/*
+!/.gitignore
+!/README.md
+!/package.json
+!/package-lock.json
+!/outputs/
+/outputs/*
+!/outputs/Sidechat-Bridge/
+/outputs/Sidechat-Bridge/*
+!/outputs/Sidechat-Bridge/manifest.json
+!/outputs/Sidechat-Bridge/background.js
+!/outputs/Sidechat-Bridge/bridge-core.js
+!/outputs/Sidechat-Bridge/dom-adapter.js
+!/outputs/Sidechat-Bridge/content.js
+!/outputs/Sidechat-Bridge/popup.html
+!/outputs/Sidechat-Bridge/popup.js
+!/outputs/Sidechat-Bridge/popup.css
+!/tests/
+/tests/*
+!/tests/verify.cjs

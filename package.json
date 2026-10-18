@@ -1,0 +1,12 @@
+{
+  "name": "sidechat-bridge",
+  "version": "0.5.2",
+  "private": true,
+  "description": "Context-aware native sidechat workflow for ChatGPT in Chrome.",
+  "scripts": {
+    "test": "node tests/verify.cjs"
+  },
+  "devDependencies": {
+    "playwright": "1.62.1"
+  }
+}

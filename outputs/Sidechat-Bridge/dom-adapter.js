@@ -1,0 +1,211 @@
+(() => {
+  const ROLE = '[data-message-author-role="user"],[data-message-author-role="assistant"]';
+  const TURN = '[data-testid^="conversation-turn-"],[data-turn="user"],[data-turn="assistant"],article[data-turn-id],article[data-testid*="turn"]';
+  const excluded = node => !!node.closest('#sidechat-bridge,nav,header,footer,form,[contenteditable="true"],textarea');
+  const outermost = nodes => nodes.filter(node => !nodes.some(parent => parent !== node && parent.contains(node)));
+  const root = () => document.querySelector('main,[role="main"]') || document.body;
+  function roleOf(node) {
+    return node.getAttribute('data-message-author-role') || node.getAttribute('data-turn') ||
+      node.querySelector(ROLE)?.getAttribute('data-message-author-role') ||
+      (node.matches('.markdown,.prose') || node.querySelector('.markdown,.prose') ? 'assistant' : 'user');
+  }
+  function entries() {
+    const area = root();
+    // Current ChatGPT browser UI: search units are individual messages, whereas
+    // data-talvt-turn-state wraps a user message AND its assistant response.
+    const units = outermost([...area.querySelectorAll('[data-chatgpt-search-unit-key]')]
+      .filter(node => !excluded(node) && /:(user|assistant)$/.test(node.getAttribute('data-chatgpt-search-unit-key'))));
+    if (units.length) return { mode: 'search-unit', entries: units.map(node => ({ node, role: node.getAttribute('data-chatgpt-search-unit-key').split(':').at(-1) })) };
+    const modern = [];
+    for (const turn of outermost([...area.querySelectorAll('[data-talvt-turn-state]')].filter(node => !excluded(node)))) {
+      for (const heading of turn.querySelectorAll('[data-conversation-role],h4.sr-only')) {
+        const label = heading.textContent.trim();
+        const explicit = heading.getAttribute('data-conversation-role');
+        const role = ['user','assistant'].includes(explicit) ? explicit : /^(你说|你說|您说|您說|You said|You)[:：]?$/.test(label) ? 'user' : /^(ChatGPT(?: said| 说| 說)?|Assistant)[:：]?$/.test(label) ? 'assistant' : null;
+        if (!role) continue;
+        const node = /^H[1-6]$/.test(heading.tagName) ? heading.parentElement : heading;
+        if (!modern.some(item => item.node === node)) modern.push({ node, role });
+      }
+    }
+    if (modern.length) return { mode: 'talvt', entries: modern };
+    let nodes = outermost([...area.querySelectorAll(TURN)].filter(node => !excluded(node)));
+    let mode = 'turn';
+    if (!nodes.length) { nodes = outermost([...area.querySelectorAll(ROLE)].filter(node => !excluded(node))); mode = 'role'; }
+    if (!nodes.length) { nodes = outermost([...area.querySelectorAll('article')].filter(node => !excluded(node))); mode = 'article'; }
+    if (!nodes.length) {
+      nodes = outermost([...area.querySelectorAll('.markdown,.prose,[data-message-content],.whitespace-pre-wrap')].filter(node => !excluded(node)));
+      mode = 'body';
+    }
+    return { mode, entries: nodes.map(node => ({ node, role: roleOf(node) })) };
+  }
+  function readText(node) {
+    if (node.nodeType === Node.TEXT_NODE) return node.textContent;
+    if (node.nodeType !== Node.ELEMENT_NODE) return '';
+    if (node.matches('button,svg,script,style,nav,form,textarea,[contenteditable="true"],[aria-hidden="true"],.sr-only,#sidechat-bridge')) return '';
+    if (node.matches('.katex')) {
+      const tex = node.querySelector('annotation[encoding="application/x-tex"]');
+      if (tex) return ` $${tex.textContent}$ `;
+    }
+    if (node.matches('pre')) return `\n\n\`\`\`\n${(node.querySelector('code') || node).textContent}\n\`\`\`\n\n`;
+    if (node.matches('br')) return '\n';
+    const content = [...node.childNodes].map(readText).join('');
+    return node.matches('p,div,li,h1,h2,h3,h4,blockquote,tr,section,article') ? `\n${content}\n` : node.matches('td,th') ? content + '\t' : content;
+  }
+  const text = node => readText(node).replace(/\n{3,}/g, '\n\n').trim();
+  function snapshot(capture, limit = 20) {
+    const found = entries();
+    let items = found.entries, endIndex;
+    if (capture?.endNode?.isConnected) {
+      const end = capture.endNode.nodeType === Node.ELEMENT_NODE ? capture.endNode : capture.endNode.parentElement;
+      let index = items.findIndex(item => item.node === end || item.node.contains(end));
+      // Some selections end at a shared wrapper boundary, outside the message.
+      if (index < 0 && capture.range) {
+        for (let i = 0; i < items.length; i++) {
+          try { if (capture.range.intersectsNode(items[i].node)) index = i; } catch {}
+        }
+      }
+      if (index >= 0) endIndex = index;
+      else items = []; // Do not attach unrelated later messages when the anchor is unknown.
+    } else if (capture) items = [];
+    const messages = items.map(item => ({ role: item.role, text: text(item.node) }));
+    return { messages, endIndex, limit, selection: capture?.text || '', mode: found.mode };
+  }
+  function editor() {
+    return [...document.querySelectorAll('#prompt-textarea,textarea[data-testid="prompt-textarea"],main [contenteditable="true"][role="textbox"],textarea[placeholder]')]
+      .find(node => !node.closest('#sidechat-bridge') && node.getClientRects().length && (node.isContentEditable || node.tagName === 'TEXTAREA'));
+  }
+  const editorText = node => node.tagName === 'TEXTAREA' ? node.value : node.innerText;
+  function positionAtEnd(node) {
+    node.focus({ preventScroll: true });
+    if (node.tagName === 'TEXTAREA') node.setSelectionRange(node.value.length, node.value.length);
+    else {
+      const range = document.createRange(); range.selectNodeContents(node); range.collapse(false);
+      const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range);
+    }
+    // ChatGPT scrolls a wrapper around its rich editor, rather than the editor itself.
+    (node.lastElementChild || node).scrollIntoView({ block: 'nearest', behavior: 'instant' });
+    for (let parent = node; parent; parent = parent.parentElement) {
+      if (parent === node || /auto|scroll/.test(getComputedStyle(parent).overflowY)) {
+        parent.scrollTo({ top: parent.scrollHeight, behavior: 'instant' });
+      }
+    }
+  }
+  async function focusComposerEnd() {
+    const node = editor();
+    if (!node) throw new Error('未找到右侧输入框。');
+    const initial = editorText(node);
+    const interaction = new AbortController();
+    let interrupted = false;
+    const stop = event => { if (event.isTrusted) interrupted = true; };
+    for (const name of ['pointerdown', 'keydown', 'input']) document.addEventListener(name, stop, { capture: true, signal: interaction.signal });
+    try {
+      positionAtEnd(node);
+      // Let the native editor finish its input render and the receiving split pane activate.
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      if (!node.isConnected || interrupted || editorText(node) !== initial) return;
+      positionAtEnd(node);
+      await new Promise(resolve => setTimeout(resolve, 100));
+      // One bounded repair handles the editor's later size/scroll reset, without fighting typing.
+      if (node.isConnected && !interrupted && document.activeElement === node && editorText(node) === initial) positionAtEnd(node);
+    } finally { interaction.abort(); }
+  }
+  function pasteContext(value) {
+    if (document.querySelector('[data-testid="stop-button"],button[aria-label="Stop generating"],button[aria-label="停止生成"]')) throw new Error('右侧正在生成回答，请等完成后再粘贴。');
+    const node = editor();
+    if (!node) throw new Error('未找到右侧原生输入框，请刷新右侧网页，或直接粘贴剪贴板内容。');
+    const current = editorText(node);
+    const normalize = input => input.replace(/\r\n/g, '\n').replace(/\n+/g, '\n').trim();
+    if (current.includes(SidechatCore.MARKER)) {
+      if (normalize(current).startsWith(normalize(value))) return { alreadyPresent: true };
+      throw new Error('右侧已有待发送的上下文。请先发送或自行清空；本次内容仍在剪贴板。');
+    }
+    const desired = value + current;
+    node.focus();
+    if (node.tagName === 'TEXTAREA') {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(node, desired);
+      node.dispatchEvent(new Event('input', { bubbles: true }));
+      node.setSelectionRange(desired.length, desired.length);
+    } else {
+      const range = document.createRange(); range.selectNodeContents(node); range.collapse(true);
+      const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range);
+      if (!document.execCommand('insertText', false, value)) throw new Error('右侧编辑器未接受自动粘贴，请手动粘贴剪贴板内容。');
+      const end = document.createRange(); end.selectNodeContents(node); end.collapse(false);
+      selection.removeAllRanges(); selection.addRange(end);
+    }
+    if (normalize(editorText(node)) !== normalize(desired)) throw new Error('无法确认完整填入，请检查右侧草稿；剪贴板中保留完整内容。');
+    return { alreadyPresent: false };
+  }
+  const generating = () => !!document.querySelector('[data-testid="stop-button"],button[aria-label="Stop generating"],button[aria-label="停止生成"]');
+  async function renameConversation(title, expectedUrl, signal) {
+    const visible = node => node?.getClientRects().length && getComputedStyle(node).visibility !== 'hidden';
+    const label = node => (node.getAttribute('aria-label') || node.textContent).trim();
+    const valid = () => !signal?.aborted && SidechatCore.pageKey(location.href) === expectedUrl;
+    const find = (selector, pattern, area = document) => [...area.querySelectorAll(selector)].find(node => visible(node) && pattern.test(label(node)));
+    const wait = async getter => {
+      const until = Date.now() + 900;
+      while (Date.now() < until && valid()) { const node = getter(); if (node) return node; await new Promise(resolve => setTimeout(resolve, 30)); }
+      return null;
+    };
+    if (!valid() || generating() || document.querySelector('[role="dialog"],[role="menu"]')) return false;
+    const more = [...document.querySelectorAll('button[data-testid="conversation-options-button"],button[aria-label="更多"],button[aria-label="More"]')]
+      .find(node => visible(node) && !node.closest('[data-chatgpt-search-unit-key],[data-talvt-turn-state],nav,aside'));
+    if (!more) return false;
+    more.click();
+    const rename = await wait(() => find('[role="menuitem"]', /^(重命名|重新命名|Rename)(?:聊天| chat)?$/i));
+    if (!rename || !valid()) return false;
+    rename.click();
+    const dialog = await wait(() => [...document.querySelectorAll('[role="dialog"]')].find(node => visible(node) && /重命名|重新命名|Rename/i.test(node.innerText)));
+    if (!dialog || !valid()) return false;
+    const input = [...dialog.querySelectorAll('input:not([type="hidden"])')].find(visible);
+    const save = find('button', /^(保存|儲存|Save)$/i, dialog);
+    if (!input || !save) return false;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, title);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    if (!valid() || input.value !== title || save.disabled) return false;
+    save.click();
+    return !!await wait(() => !dialog.isConnected || !visible(dialog));
+  }
+  const promotionClicks = new WeakMap();
+  function dismissSubscriptionPrompts() {
+    let retryAfter = 0;
+    const excluded = '#sidechat-bridge,[role="dialog"],[role="alertdialog"],[role="menu"],nav,aside,form,textarea,[contenteditable="true"],[data-chatgpt-search-unit-key],[data-talvt-turn-state],[data-message-author-role],article,.markdown,.prose,[data-message-content]';
+    const label = node => (node.getAttribute('aria-label') || node.getAttribute('title') || node.textContent || '').replace(/\s+/g, ' ').trim();
+    const visible = node => !!node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden' && !node.closest('[hidden],[aria-hidden="true"]');
+    const upgrade = /^(升级订阅|升級訂閱|升级套餐|升級方案|升级方案|Upgrade(?: plan| subscription)?|Get Plus)$/i;
+    const close = /^(关闭|關閉|Close|Dismiss|关闭(?:升级|订阅|推广)(?:提示|横幅)?|Dismiss (?:upgrade|subscription|promotion)(?: banner| offer)?|Close (?:banner|promotion))$/i;
+    for (const offer of document.querySelectorAll('button,a')) {
+      if (!upgrade.test(label(offer)) || offer.closest(excluded) || !visible(offer)) continue;
+      const box = offer.getBoundingClientRect();
+      if (box.top < 0 || box.bottom > 200 || box.height > 80) continue;
+      let toolbar = offer.closest('header,[role="banner"],#conversation-header,#page-header,[data-testid="conversation-header"],[data-testid="upgrade-banner"]');
+      // Some ChatGPT layouts use a plain div for the top bar. Require its native Share action.
+      if (!toolbar) for (let parent = offer.parentElement, depth = 0; parent && depth < 5; parent = parent.parentElement, depth++) {
+        if (parent.matches('main,body,html') || parent.closest(excluded) || parent.getBoundingClientRect().height > 120) break;
+        if ([...parent.querySelectorAll('button')].some(button => /^(分享|Share)$/i.test(label(button)))) { toolbar = parent; break; }
+      }
+      if (!toolbar || toolbar.closest(excluded)) continue;
+      for (let parent = offer.parentElement; parent && toolbar.contains(parent); parent = parent.parentElement) {
+        if (parent.getBoundingClientRect().height > 120) break;
+        const controls = [...parent.querySelectorAll('button,a')].filter(visible);
+        const candidates = controls.filter(button => button.tagName === 'BUTTON' && !button.disabled && button !== offer && !button.contains(offer) && close.test(label(button)));
+        if (candidates.length !== 1 || controls.some(button => button !== offer && !button.contains(offer) && button !== candidates[0] && !(parent === toolbar && /^(分享|Share|更多|More)$/i.test(label(button))))) {
+          if (parent === toolbar) break;
+          continue;
+        }
+        const button = candidates[0];
+        const closeBox = button.getBoundingClientRect();
+        if (closeBox.left < box.right - 4 || closeBox.left - box.right > 80 || Math.abs((closeBox.top + closeBox.bottom - box.top - box.bottom) / 2) > 20) break;
+        const remaining = 500 - (Date.now() - (promotionClicks.get(button) || 0));
+        if (remaining <= 0) {
+          promotionClicks.set(button, Date.now());
+          button.click();
+        } else retryAfter = retryAfter ? Math.min(retryAfter, remaining) : remaining;
+        break;
+      }
+    }
+    return retryAfter;
+  }
+  globalThis.SidechatDOM = { root, entries, snapshot, text, editor, editorText, pasteContext, focusComposerEnd, generating, renameConversation, dismissSubscriptionPrompts };
+})();
