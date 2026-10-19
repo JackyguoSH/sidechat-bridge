@@ -5,6 +5,16 @@ function check(name,fn){fn();passed++;console.log('PASS',name)}
 const sourceHTML=`<!doctype html><html><meta charset="utf-8"><title>主对话</title><body><main>${Array.from({length:8},(_,i)=>`<article data-turn="${i%2?'assistant':'user'}"><p id="m${i}">message ${i} ${i===3?'为什么要把矩阵补零到 2 的整数次幂？':''}</p>${i===3?'<span class="katex"><annotation encoding="application/x-tex">n^{\\log_2 7}</annotation><span aria-hidden="true">DUPLICATE</span></span><pre><code>const n = 8;</code></pre>':''}</article>`).join('')}<form><textarea id="prompt-textarea">左侧原草稿</textarea><button type="button" data-testid="send-button">Send</button></form></main></body></html>`;
 const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title><body><main><article data-turn="assistant"><p id="m3">右侧可正常复制的回答。</p></article><form><textarea id="prompt-textarea">这里为什么要补零？</textarea><button type="button" data-testid="send-button">Send</button></form></main></body></html>';
 (async()=>{
+ check('branding icons exist at every declared Chrome size',()=>{
+  const manifest=JSON.parse(fs.readFileSync(path.join(root,'manifest.json'),'utf8'));
+  assert.equal(manifest.name,'ChatGPT Sidechat');
+  assert.deepEqual(manifest.action.default_icon,manifest.icons);
+  for(const size of [16,32,48,128]){
+   const png=fs.readFileSync(path.join(root,manifest.icons[size]));
+   assert.equal(png.subarray(0,8).toString('hex'),'89504e470d0a1a0a');
+   assert.equal(png.readUInt32BE(16),size);assert.equal(png.readUInt32BE(20),size);
+  }
+ });
  const core={};vm.runInNewContext(fs.readFileSync(path.join(root,'bridge-core.js'),'utf8'),core);
  check('selected text alone produces a transfer without a question form',()=>assert.match(core.SidechatCore.buildTransfer({selection:'quote'}).text,/我想问：\n$/));
  check('oversized transfer fails without silently truncating',()=>assert.throws(()=>core.SidechatCore.buildTransfer({selection:'x'.repeat(61000)}),/60,000/));
@@ -15,13 +25,13 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
   const relay=(msg,sender={})=>new Promise(resolve=>listener(msg,sender,resolve));
   const send=async(id,msg)=>pages.get(id).evaluate(msg=>new Promise(resolve=>{let replied=false;for(const fn of window.listeners)fn(msg,{},value=>{if(!replied){replied=true;resolve(value)}});if(!replied && !window.listeners.length)resolve(null)}),msg);
   const area=obj=>({get:async name=>({[name]:structuredClone(obj[name])}),set:async val=>Object.assign(obj,structuredClone(val)),remove:async name=>{for(const item of Array.isArray(name)?name:[name])delete obj[item]}});
-  const chrome={storage:{local:area(local),session:area(session)},runtime:{getManifest:()=>({version:'0.5.4'}),onInstalled:{addListener:fn=>installed=fn},onStartup:{addListener:fn=>startup=fn},onMessage:{addListener:fn=>listener=fn}},scripting:{executeScript:async({target,files})=>{injections.set(target.tabId,(injections.get(target.tabId)||0)+1);for(const name of files)await pages.get(target.tabId).addScriptTag({path:path.join(root,name)})}},tabs:{get:async id=>{if(!tabs.has(id))throw Error('closed');return info(id)},query:async query=>[...tabs.keys()].map(info).filter(tab=>(query.windowId===undefined||tab.windowId===query.windowId)&&tab.url.startsWith('https://chatgpt.com/')),sendMessage:send,update:async(id,change)=>{Object.assign(tabs.get(id),change);return info(id)},createSplit:async()=>{},onRemoved:{addListener:fn=>removed=fn},create:async properties=>{assert.ok(allowCreate,'must not create tabs without explicit action');newTabs++;creates.push(properties);const id=100+newTabs;await make(id,properties.url,targetHTML.replace('这里为什么要补零？',''),{windowId:properties.windowId,splitViewId:99,index:tabs.get(properties.splitWithTabId).index+1,bootstrap:false});tabs.get(properties.splitWithTabId).splitViewId=99;return info(id)},reload:async()=>{throw Error('must not reload live drafts')}}};
+  const chrome={storage:{local:area(local),session:area(session)},runtime:{getManifest:()=>({version:'0.5.5'}),onInstalled:{addListener:fn=>installed=fn},onStartup:{addListener:fn=>startup=fn},onMessage:{addListener:fn=>listener=fn}},scripting:{executeScript:async({target,files})=>{injections.set(target.tabId,(injections.get(target.tabId)||0)+1);for(const name of files)await pages.get(target.tabId).addScriptTag({path:path.join(root,name)})}},tabs:{get:async id=>{if(!tabs.has(id))throw Error('closed');return info(id)},query:async query=>[...tabs.keys()].map(info).filter(tab=>(query.windowId===undefined||tab.windowId===query.windowId)&&tab.url.startsWith('https://chatgpt.com/')),sendMessage:send,update:async(id,change)=>{Object.assign(tabs.get(id),change);return info(id)},createSplit:async()=>{},onRemoved:{addListener:fn=>removed=fn},create:async properties=>{assert.ok(allowCreate,'must not create tabs without explicit action');newTabs++;creates.push(properties);const id=100+newTabs;await make(id,properties.url,targetHTML.replace('这里为什么要补零？',''),{windowId:properties.windowId,splitViewId:99,index:tabs.get(properties.splitWithTabId).index+1,bootstrap:false});tabs.get(properties.splitWithTabId).splitViewId=99;return info(id)},reload:async()=>{throw Error('must not reload live drafts')}}};
   vm.runInNewContext(fs.readFileSync(path.join(root,'background.js'),'utf8'),{chrome,URL,Number,Promise,Date,setTimeout});
   async function make(id,url,html,extra={}){
    const page=await browser.newPage();pages.set(id,page);tabs.set(id,{id,url,index:id-1,windowId:1,splitViewId:-1,...extra});
    await page.route('https://chatgpt.com/**',route=>route.fulfill({contentType:'text/html; charset=utf-8',body:html}));
    await page.exposeFunction('relay',msg=>relay(msg,{tab:info(id)}));await page.goto(url);
-   await page.evaluate(()=>{window.listeners=[];window.nativeSends=0;window.__extensionVersion='0.5.4';document.querySelector('[data-testid="send-button"]')?.addEventListener('click',()=>window.nativeSends++);window.chrome={runtime:{id:'test-extension',getManifest:()=>({version:window.__extensionVersion}),sendMessage:msg=>window.relay(msg),onMessage:{addListener:fn=>window.listeners.push(fn),removeListener:fn=>{window.listeners=window.listeners.filter(item=>item!==fn)}}}}});
+   await page.evaluate(()=>{window.listeners=[];window.nativeSends=0;window.__extensionVersion='0.5.5';document.querySelector('[data-testid="send-button"]')?.addEventListener('click',()=>window.nativeSends++);window.chrome={runtime:{id:'test-extension',getManifest:()=>({version:window.__extensionVersion}),sendMessage:msg=>window.relay(msg),onMessage:{addListener:fn=>window.listeners.push(fn),removeListener:fn=>{window.listeners=window.listeners.filter(item=>item!==fn)}}}}});
    if(extra.bootstrap!==false)for(const name of ['bridge-core.js','dom-adapter.js','content.js'])await page.addScriptTag({path:path.join(root,name)});
    return page;
   }
@@ -139,7 +149,7 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
   await native.addScriptTag({path:path.join(root,'content.js')});
   assert.equal(await native.locator('#sidechat-bridge').count(),1);assert.equal(await native.locator('[data-sidechat-native-action]').count(),1);
   check('same-version reinjection does not duplicate the menu',()=>{});
-  await native.evaluate(()=>window.__extensionVersion='0.5.5');await native.addScriptTag({path:path.join(root,'content.js')});await select(native);
+  await native.evaluate(()=>window.__extensionVersion='0.5.6');await native.addScriptTag({path:path.join(root,'content.js')});await select(native);
   assert.equal(await native.locator('#sidechat-bridge').count(),1);assert.equal(await native.locator('[data-sidechat-native-action]').count(),1);
   assert.equal(await native.evaluate(()=>window.listeners.length),1);
   check('new-version injection disposes old listeners and UI',()=>{});

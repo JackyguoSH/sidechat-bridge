@@ -19,3 +19,7 @@
 !/tests/
 /tests/*
 !/tests/verify.cjs
+
+!/outputs/Sidechat-Bridge/icons/
+/outputs/Sidechat-Bridge/icons/*
+!/outputs/Sidechat-Bridge/icons/*.png

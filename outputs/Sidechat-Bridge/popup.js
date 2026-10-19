@@ -1,5 +1,5 @@
 const $ = id => document.getElementById(id);
-$('version').textContent = 'Sidechat Bridge ' + chrome.runtime.getManifest().version + ' · 已开启页面自动连接';
+$('version').textContent = chrome.runtime.getManifest().name + ' ' + chrome.runtime.getManifest().version + ' · 已开启页面自动连接';
 async function request(message) {
   const result = await chrome.runtime.sendMessage(message);
   if (!result?.ok) throw new Error(result?.error || '设置连接失败。');
