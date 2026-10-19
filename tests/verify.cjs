@@ -15,13 +15,13 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
   const relay=(msg,sender={})=>new Promise(resolve=>listener(msg,sender,resolve));
   const send=async(id,msg)=>pages.get(id).evaluate(msg=>new Promise(resolve=>{let replied=false;for(const fn of window.listeners)fn(msg,{},value=>{if(!replied){replied=true;resolve(value)}});if(!replied && !window.listeners.length)resolve(null)}),msg);
   const area=obj=>({get:async name=>({[name]:structuredClone(obj[name])}),set:async val=>Object.assign(obj,structuredClone(val)),remove:async name=>{for(const item of Array.isArray(name)?name:[name])delete obj[item]}});
-  const chrome={storage:{local:area(local),session:area(session)},runtime:{getManifest:()=>({version:'0.5.3'}),onInstalled:{addListener:fn=>installed=fn},onStartup:{addListener:fn=>startup=fn},onMessage:{addListener:fn=>listener=fn}},scripting:{executeScript:async({target,files})=>{injections.set(target.tabId,(injections.get(target.tabId)||0)+1);for(const name of files)await pages.get(target.tabId).addScriptTag({path:path.join(root,name)})}},tabs:{get:async id=>{if(!tabs.has(id))throw Error('closed');return info(id)},query:async query=>[...tabs.keys()].map(info).filter(tab=>(query.windowId===undefined||tab.windowId===query.windowId)&&tab.url.startsWith('https://chatgpt.com/')),sendMessage:send,update:async(id,change)=>{Object.assign(tabs.get(id),change);return info(id)},createSplit:async()=>{},onRemoved:{addListener:fn=>removed=fn},create:async properties=>{assert.ok(allowCreate,'must not create tabs without explicit action');newTabs++;creates.push(properties);const id=100+newTabs;await make(id,properties.url,targetHTML.replace('这里为什么要补零？',''),{windowId:properties.windowId,splitViewId:99,index:tabs.get(properties.splitWithTabId).index+1,bootstrap:false});tabs.get(properties.splitWithTabId).splitViewId=99;return info(id)},reload:async()=>{throw Error('must not reload live drafts')}}};
+  const chrome={storage:{local:area(local),session:area(session)},runtime:{getManifest:()=>({version:'0.5.4'}),onInstalled:{addListener:fn=>installed=fn},onStartup:{addListener:fn=>startup=fn},onMessage:{addListener:fn=>listener=fn}},scripting:{executeScript:async({target,files})=>{injections.set(target.tabId,(injections.get(target.tabId)||0)+1);for(const name of files)await pages.get(target.tabId).addScriptTag({path:path.join(root,name)})}},tabs:{get:async id=>{if(!tabs.has(id))throw Error('closed');return info(id)},query:async query=>[...tabs.keys()].map(info).filter(tab=>(query.windowId===undefined||tab.windowId===query.windowId)&&tab.url.startsWith('https://chatgpt.com/')),sendMessage:send,update:async(id,change)=>{Object.assign(tabs.get(id),change);return info(id)},createSplit:async()=>{},onRemoved:{addListener:fn=>removed=fn},create:async properties=>{assert.ok(allowCreate,'must not create tabs without explicit action');newTabs++;creates.push(properties);const id=100+newTabs;await make(id,properties.url,targetHTML.replace('这里为什么要补零？',''),{windowId:properties.windowId,splitViewId:99,index:tabs.get(properties.splitWithTabId).index+1,bootstrap:false});tabs.get(properties.splitWithTabId).splitViewId=99;return info(id)},reload:async()=>{throw Error('must not reload live drafts')}}};
   vm.runInNewContext(fs.readFileSync(path.join(root,'background.js'),'utf8'),{chrome,URL,Number,Promise,Date,setTimeout});
   async function make(id,url,html,extra={}){
    const page=await browser.newPage();pages.set(id,page);tabs.set(id,{id,url,index:id-1,windowId:1,splitViewId:-1,...extra});
    await page.route('https://chatgpt.com/**',route=>route.fulfill({contentType:'text/html; charset=utf-8',body:html}));
    await page.exposeFunction('relay',msg=>relay(msg,{tab:info(id)}));await page.goto(url);
-   await page.evaluate(()=>{window.listeners=[];window.nativeSends=0;window.__extensionVersion='0.5.3';document.querySelector('[data-testid="send-button"]')?.addEventListener('click',()=>window.nativeSends++);window.chrome={runtime:{id:'test-extension',getManifest:()=>({version:window.__extensionVersion}),sendMessage:msg=>window.relay(msg),onMessage:{addListener:fn=>window.listeners.push(fn),removeListener:fn=>{window.listeners=window.listeners.filter(item=>item!==fn)}}}}});
+   await page.evaluate(()=>{window.listeners=[];window.nativeSends=0;window.__extensionVersion='0.5.4';document.querySelector('[data-testid="send-button"]')?.addEventListener('click',()=>window.nativeSends++);window.chrome={runtime:{id:'test-extension',getManifest:()=>({version:window.__extensionVersion}),sendMessage:msg=>window.relay(msg),onMessage:{addListener:fn=>window.listeners.push(fn),removeListener:fn=>{window.listeners=window.listeners.filter(item=>item!==fn)}}}}});
    if(extra.bootstrap!==false)for(const name of ['bridge-core.js','dom-adapter.js','content.js'])await page.addScriptTag({path:path.join(root,name)});
    return page;
   }
@@ -139,7 +139,7 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
   await native.addScriptTag({path:path.join(root,'content.js')});
   assert.equal(await native.locator('#sidechat-bridge').count(),1);assert.equal(await native.locator('[data-sidechat-native-action]').count(),1);
   check('same-version reinjection does not duplicate the menu',()=>{});
-  await native.evaluate(()=>window.__extensionVersion='0.5.4');await native.addScriptTag({path:path.join(root,'content.js')});await select(native);
+  await native.evaluate(()=>window.__extensionVersion='0.5.5');await native.addScriptTag({path:path.join(root,'content.js')});await select(native);
   assert.equal(await native.locator('#sidechat-bridge').count(),1);assert.equal(await native.locator('[data-sidechat-native-action]').count(),1);
   assert.equal(await native.evaluate(()=>window.listeners.length),1);
   check('new-version injection disposes old listeners and UI',()=>{});
@@ -252,35 +252,39 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
   check('the real selection action carries explicit creation intent through the copy event',()=>{});
   assert.deepEqual(Object.keys(local),['prefs']);assert.ok(!JSON.stringify(session).includes('【主对话参考资料】'));
   check('only pairing and title metadata are retained, never the copied transcript',()=>{});
-  const promo=await make(15,'https://chatgpt.com/c/promo','<header><div id="offer"><a href="/upgrade">升级订阅</a><button aria-label="关闭">×</button></div><button aria-label="分享">Share</button></header><main><article data-turn="assistant"><p>升级订阅</p><button aria-label="关闭">×</button></article><div role="dialog"><a>升级订阅</a><button aria-label="关闭">×</button></div></main>');
-  await promo.evaluate(()=>{
-   window.promoCloses=0;window.otherCloses=0;
-   document.querySelector('#offer button').onclick=()=>{window.promoCloses++;document.getElementById('offer').hidden=true};
-   document.querySelectorAll('main button').forEach(button=>button.onclick=()=>window.otherCloses++);
-  });
-  await promo.waitForFunction(()=>window.promoCloses===1);
-  assert.equal(await promo.evaluate(()=>window.otherCloses),0);
-  check('only the native top upgrade promotion is dismissed, never message or dialog controls',()=>{});
-  await promo.evaluate(()=>document.getElementById('offer').hidden=false);
-  await promo.waitForFunction(()=>window.promoCloses===2);
-  check('the same promotion node is dismissed even when it reappears immediately',()=>{});
-  await promo.evaluate(()=>{const node=document.createElement('div');node.role='banner';node.id='late-offer';node.innerHTML='<div><button>Upgrade plan</button><button aria-label="Dismiss">×</button></div>';node.querySelector('[aria-label="Dismiss"]').onclick=()=>{window.promoCloses++;node.remove()};document.body.prepend(node)});
-  await promo.waitForFunction(()=>window.promoCloses===3);
-  check('late-mounted subscription banners are closed without opening the subscription action',()=>{});
-  await promo.evaluate(()=>{
-   const toolbar=document.createElement('header');toolbar.innerHTML='<div id="ambiguous"><a>升级订阅</a><button aria-label="关闭">×</button><button aria-label="删除">Delete</button></div>';
-   toolbar.querySelectorAll('button').forEach(button=>button.onclick=()=>window.otherCloses++);document.body.prepend(toolbar);
-   const lower=document.createElement('header');lower.style.position='fixed';lower.style.top='400px';lower.innerHTML='<a>升级订阅</a><button aria-label="关闭">×</button>';lower.querySelector('button').onclick=()=>window.otherCloses++;document.body.append(lower);
-  });
-  await promo.waitForTimeout(300);assert.equal(await promo.evaluate(()=>window.otherCloses),0);
-  check('ambiguous controls and promotions outside the page header are left untouched',()=>{});
-  await promo.evaluate(()=>{const bar=document.createElement('header');bar.id='flat-bar';bar.innerHTML='<a>升级订阅</a><button aria-label="关闭">×</button><button aria-label="分享">Share</button><button aria-label="更多">More</button>';bar.querySelector('[aria-label="关闭"]').onclick=()=>{window.promoCloses++;bar.remove()};document.body.prepend(bar)});
-  await promo.waitForFunction(()=>window.promoCloses===4);
-  check('a flat native header with Share and More still closes only the adjacent promotion',()=>{});
-
-  await promo.evaluate(()=>{const bar=document.createElement('div');bar.id='real-header';bar.style.cssText='display:flex;align-items:center;height:36px';bar.innerHTML='<div style="height:34px"><div style="height:34px"><button>升级订阅</button><button aria-label="关闭升级提醒">×</button></div></div><button aria-label="分享">Share</button><button aria-label="更多">More</button>';bar.querySelector('[aria-label="关闭升级提醒"]').onclick=()=>{window.promoCloses++;bar.remove()};document.body.prepend(bar)});
-  await promo.waitForFunction(()=>window.promoCloses===5);
-  check('the real ChatGPT nested div toolbar and close-upgrade-reminder label are recognized',()=>{});
+  const promo=await make(15,'https://chatgpt.com/c/promo','<header><div id="offer"><a href="/upgrade">升级订阅</a><button id="offer-close" aria-label="关闭升级提醒">×</button></div><button id="share" aria-label="分享">Share</button></header><main><article data-turn="assistant"><p>升级订阅</p><button aria-label="关闭">×</button></article><div role="dialog"><a>升级订阅</a><button aria-label="关闭">×</button></div></main>');
+  await promo.evaluate(()=>{window.promoClicks=0;document.querySelectorAll('button,a').forEach(node=>node.addEventListener('click',()=>window.promoClicks++))});
+  await promo.locator('#offer').waitFor({state:'hidden'});
+  assert.equal(await promo.locator('#offer-close').count(),1);assert.equal(await promo.locator('#offer-close').isVisible(),false);assert.equal(await promo.locator('#share').isVisible(),true);
+  assert.equal(await promo.locator('main article button').isVisible(),true);assert.equal(await promo.locator('[role="dialog"] button').isVisible(),true);
+  check('the complete upgrade component is hidden without deleting its close button or adjacent actions',()=>{});
+  assert.equal(await promo.evaluate(()=>window.promoClicks),0);
+  check('hiding promotions never clicks either the upgrade or native close action',()=>{});
+  await promo.locator('#offer a').evaluate(node=>node.closest('[data-sidechat-promotion-hidden]').removeAttribute('data-sidechat-promotion-hidden'));
+  await promo.locator('#offer a').waitFor({state:'hidden'});
+  check('the component remains hidden when the page strips its visibility marker',()=>{});
+  await promo.locator('#offer').evaluate(node=>{const next=document.createElement('div');next.id='offer';next.innerHTML='<a>升级订阅</a><button aria-label="关闭升级提醒">×</button>';node.replaceWith(next)});
+  await promo.locator('#offer').waitFor({state:'hidden'});
+  check('a re-rendered promotion is hidden again',()=>{});
+  await promo.evaluate(()=>{const bar=document.createElement('header');bar.id='home-header';bar.style.cssText='display:flex;align-items:center;height:52px';bar.innerHTML='<div class="group/titlebar" style="display:flex;height:36px"><div style="height:34px"><div id="home-offer" style="height:34px"><button id="home-upgrade">升级订阅</button></div></div><button id="temporary" aria-label="临时聊天">◌</button><button id="mode">聊天</button></div>';document.body.prepend(bar)});
+  await promo.locator('#home-upgrade').waitFor({state:'hidden'});
+  assert.equal(await promo.locator('#temporary').isVisible(),true);assert.equal(await promo.locator('#mode').isVisible(),true);
+  check('the real homepage header needs no close button and keeps Temporary Chat and mode controls',()=>{});
+  await promo.evaluate(()=>{const bar=document.createElement('header');bar.id='flat-header';bar.innerHTML='<a id="flat-upgrade">升级订阅</a><button id="flat-close" aria-label="关闭升级提醒">×</button><button id="flat-share" aria-label="分享">Share</button><button id="flat-more" aria-label="更多">More</button>';document.body.prepend(bar)});
+  await promo.locator('#flat-upgrade').waitFor({state:'hidden'});assert.equal(await promo.locator('#flat-close').isVisible(),false);assert.equal(await promo.locator('#flat-share').isVisible(),true);assert.equal(await promo.locator('#flat-more').isVisible(),true);
+  check('flat conversation toolbars hide the upgrade and matching cross together',()=>{});
+  await promo.evaluate(()=>{const later=document.createElement('div');later.role='banner';later.id='late-offer';later.innerHTML='<button>Upgrade plan</button>';document.body.prepend(later);const side=document.createElement('aside');side.innerHTML='<button id="account-upgrade">升级订阅</button>';document.body.append(side);const lower=document.createElement('header');lower.style.cssText='position:fixed;top:400px';lower.innerHTML='<button id="lower-upgrade">升级订阅</button>';document.body.append(lower)});
+  await promo.locator('#late-offer button').waitFor({state:'hidden'});assert.equal(await promo.locator('#account-upgrade').isVisible(),true);assert.equal(await promo.locator('#lower-upgrade').isVisible(),true);
+  check('late promotions are hidden while sidebar accounts and lower-page controls remain available',()=>{});
+  await promo.locator('#home-upgrade').evaluate(node=>node.textContent='分享');
+  await promo.locator('#home-upgrade').waitFor({state:'visible'});
+  check('recycled nodes are restored when they become an unrelated action',()=>{});
+  await promo.evaluate(()=>window.__sidechatCopyController.dispose());
+  assert.equal(await promo.locator('#flat-upgrade').isVisible(),true);assert.equal(await promo.locator('#flat-close').isVisible(),true);assert.equal(await promo.locator('#offer button').count(),1);assert.equal(await promo.locator('#sidechat-promotion-style').count(),0);
+  check('disposing the extension restores the whole promotion and its manual close control',()=>{});
+  await promo.addScriptTag({path:path.join(root,'content.js')});await promo.locator('#flat-upgrade').waitFor({state:'hidden'});
+  assert.equal(await promo.evaluate(()=>window.promoClicks),0);
+  check('reinjection reapplies hiding without any native clicks',()=>{});
   console.log(`Completed ${passed} checks.`);
  }finally{await browser.close()}
 })().catch(error=>{console.error(error);process.exitCode=1});

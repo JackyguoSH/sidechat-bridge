@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Sidechat Bridge · 上下文侧聊",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "description": "复制 ChatGPT 正文时附带引用、前文与提示词，并填入右侧原生 ChatGPT 输入框，由你发送。",
   "minimum_chrome_version": "112",
   "permissions": ["storage", "scripting"],

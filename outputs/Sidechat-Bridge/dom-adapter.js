@@ -167,45 +167,65 @@
     save.click();
     return !!await wait(() => !dialog.isConnected || !visible(dialog));
   }
-  const promotionClicks = new WeakMap();
+  const promotionMarker = 'data-sidechat-promotion-hidden';
+  const hiddenPromotions = new Map();
+  const promotionLabel = node => (node.getAttribute('aria-label') || node.getAttribute('title') || node.textContent || '').replace(/\s+/g, ' ').trim();
+  const upgradeLabel = /^(升级订阅|升級訂閱|升级套餐|升級方案|升级方案|Upgrade(?: plan| subscription)?|Get Plus)$/i;
+  const closeLabel = /^(关闭|關閉|Close|Dismiss|关闭(?:升级|订阅|推广)(?:提示|提醒|横幅)?|Dismiss (?:upgrade|subscription|promotion)(?: banner| offer| reminder)?|Close (?:banner|promotion))$/i;
+  const promotionExcluded = '#sidechat-bridge,[role="dialog"],[role="alertdialog"],[role="menu"],nav,aside,form,textarea,[contenteditable="true"],[data-chatgpt-search-unit-key],[data-talvt-turn-state],[data-message-author-role],article,.markdown,.prose,[data-message-content]';
+  const controlsIn = node => [...node.querySelectorAll('button,a,input,[role="button"],[role="switch"],[role="tab"]')];
+  function restoreSubscriptionPrompts() {
+    for (const record of hiddenPromotions.values()) for (const target of record.targets) target.removeAttribute(promotionMarker);
+    hiddenPromotions.clear();
+    document.getElementById('sidechat-promotion-style')?.remove();
+  }
   function dismissSubscriptionPrompts() {
-    let retryAfter = 0;
-    const excluded = '#sidechat-bridge,[role="dialog"],[role="alertdialog"],[role="menu"],nav,aside,form,textarea,[contenteditable="true"],[data-chatgpt-search-unit-key],[data-talvt-turn-state],[data-message-author-role],article,.markdown,.prose,[data-message-content]';
-    const label = node => (node.getAttribute('aria-label') || node.getAttribute('title') || node.textContent || '').replace(/\s+/g, ' ').trim();
     const visible = node => !!node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden' && !node.closest('[hidden],[aria-hidden="true"]');
-    const upgrade = /^(升级订阅|升級訂閱|升级套餐|升級方案|升级方案|Upgrade(?: plan| subscription)?|Get Plus)$/i;
-    const close = /^(关闭|關閉|Close|Dismiss|关闭(?:升级|订阅|推广)(?:提示|提醒|横幅)?|Dismiss (?:upgrade|subscription|promotion)(?: banner| offer| reminder)?|Close (?:banner|promotion))$/i;
+    for (const [offer, record] of hiddenPromotions) {
+      const ownedControl = node => node === offer || node.contains(offer) || offer.contains(node) || record.closes.includes(node) && closeLabel.test(promotionLabel(node));
+      const valid = offer.isConnected && upgradeLabel.test(promotionLabel(offer)) && !offer.closest(promotionExcluded) && record.toolbar.isConnected && record.toolbar.contains(offer) &&
+        record.targets.every(node => node.isConnected) && record.closes.every(node => closeLabel.test(promotionLabel(node))) &&
+        (record.component === offer || controlsIn(record.component).every(ownedControl));
+      if (!valid) {
+        for (const target of record.targets) target.removeAttribute(promotionMarker);
+        hiddenPromotions.delete(offer);
+      } else for (const target of record.targets) if (target.getAttribute(promotionMarker) !== 'true') target.setAttribute(promotionMarker, 'true');
+    }
     for (const offer of document.querySelectorAll('button,a')) {
-      if (!upgrade.test(label(offer)) || offer.closest(excluded) || !visible(offer)) continue;
+      if (hiddenPromotions.has(offer) || !upgradeLabel.test(promotionLabel(offer)) || offer.closest(promotionExcluded) || !visible(offer)) continue;
       const box = offer.getBoundingClientRect();
       if (box.top < 0 || box.bottom > 200 || box.height > 80) continue;
       let toolbar = offer.closest('header,[role="banner"],#conversation-header,#page-header,[data-testid="conversation-header"],[data-testid="upgrade-banner"]');
-      // Some ChatGPT layouts use a plain div for the top bar. Require its native Share action.
       if (!toolbar) for (let parent = offer.parentElement, depth = 0; parent && depth < 5; parent = parent.parentElement, depth++) {
-        if (parent.matches('main,body,html') || parent.closest(excluded) || parent.getBoundingClientRect().height > 120) break;
-        if ([...parent.querySelectorAll('button')].some(button => /^(分享|Share)$/i.test(label(button)))) { toolbar = parent; break; }
+        if (parent.matches('main,body,html') || parent.closest(promotionExcluded) || parent.getBoundingClientRect().height > 120) break;
+        if (controlsIn(parent).some(button => /^(分享|Share)$/i.test(promotionLabel(button)))) { toolbar = parent; break; }
       }
-      if (!toolbar || toolbar.closest(excluded)) continue;
+      if (!toolbar || toolbar.closest(promotionExcluded)) continue;
+      let component = offer, closes = [];
       for (let parent = offer.parentElement; parent && toolbar.contains(parent); parent = parent.parentElement) {
-        if (parent.getBoundingClientRect().height > 120) break;
-        const controls = [...parent.querySelectorAll('button,a')].filter(visible);
-        const candidates = controls.filter(button => button.tagName === 'BUTTON' && !button.disabled && button !== offer && !button.contains(offer) && close.test(label(button)));
-        if (candidates.length !== 1 || controls.some(button => button !== offer && !button.contains(offer) && button !== candidates[0] && !(parent === toolbar && /^(分享|Share|更多|More)$/i.test(label(button))))) {
-          if (parent === toolbar) break;
-          continue;
+        const parentBox = parent.getBoundingClientRect();
+        if (parentBox.height > 120) break;
+        const controls = controlsIn(parent).filter(visible);
+        const isOffer = node => node === offer || node.contains(offer) || offer.contains(node);
+        const candidates = controls.filter(node => node.tagName === 'BUTTON' && !isOffer(node) && closeLabel.test(promotionLabel(node)));
+        const related = candidates.length === 1 && !controls.some(node => !isOffer(node) && node !== candidates[0] && !/^(分享|Share|更多|More|临时聊天|Temporary chat)$/i.test(promotionLabel(node)));
+        if (related) {
+          const rect = candidates[0].getBoundingClientRect();
+          if (rect.left >= box.right - 4 && rect.left - box.right <= 80 && Math.abs((rect.top + rect.bottom - box.top - box.bottom) / 2) <= 20) closes = candidates;
         }
-        const button = candidates[0];
-        const closeBox = button.getBoundingClientRect();
-        if (closeBox.left < box.right - 4 || closeBox.left - box.right > 80 || Math.abs((closeBox.top + closeBox.bottom - box.top - box.bottom) / 2) > 20) break;
-        const remaining = 500 - (Date.now() - (promotionClicks.get(button) || 0));
-        if (remaining <= 0) {
-          promotionClicks.set(button, Date.now());
-          button.click();
-        } else retryAfter = retryAfter ? Math.min(retryAfter, remaining) : remaining;
-        break;
+        if (parent !== toolbar && !parent.matches('header,main,body,html') && parentBox.height <= 80 && parentBox.width <= box.width + 160 && controls.every(node => isOffer(node) || closes.includes(node))) component = parent;
+        if (parent === toolbar) break;
       }
+      const targets = [...new Set([component, ...closes.filter(node => !component.contains(node))])];
+      hiddenPromotions.set(offer, { toolbar, component, closes, targets });
+      if (!document.getElementById('sidechat-promotion-style')) {
+        const style = document.createElement('style'); style.id = 'sidechat-promotion-style';
+        style.textContent = '[' + promotionMarker + '="true"]{display:none!important}';
+        document.head.append(style);
+      }
+      for (const target of targets) target.setAttribute(promotionMarker, 'true');
     }
-    return retryAfter;
+    return 0;
   }
-  globalThis.SidechatDOM = { root, entries, snapshot, text, editor, editorText, pasteContext, focusComposerEnd, generating, renameConversation, dismissSubscriptionPrompts };
+  globalThis.SidechatDOM = { root, entries, snapshot, text, editor, editorText, pasteContext, focusComposerEnd, generating, renameConversation, dismissSubscriptionPrompts, restoreSubscriptionPrompts };
 })();

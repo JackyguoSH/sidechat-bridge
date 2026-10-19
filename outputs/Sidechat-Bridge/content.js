@@ -25,6 +25,7 @@
     if (!mounted) return;
     mounted = false; lifecycle.abort();
     menuObserver?.disconnect(); nativeAction?.remove(); host.remove();
+    dom.restoreSubscriptionPrompts();
     titleObserver?.disconnect(); clearTimeout(nameTimer);
     clearTimeout(promotionTimer);
     clearTimeout(toastTimer); clearTimeout(fallbackTimer);
@@ -240,7 +241,7 @@
       placeMenu(selected);
     } else if (!selected) hideMenu();
   });
-  menuObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'data-state'] });
+  menuObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'data-state', 'aria-label', 'data-sidechat-promotion-hidden'] });
   function onMessage(message, sender, respond) {
     if (message.type === 'SIDEBRIDGE_PING') { respond({ ok: true, version, editorReady: !!dom.editor() }); return; }
     if (message.type === 'SIDECHAT_CONFIG') { configureName(message.sidechat); respond({ ok: true }); return; }
