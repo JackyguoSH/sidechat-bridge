@@ -162,8 +162,11 @@
     if (handledCopy) return;
     // The relay can still fill the target if this browser denies clipboard writing.
     let copied = false;
-    try { await navigator.clipboard.writeText(data.text); copied = true; } catch {}
+    // Clipboard permission/UI can stall independently of the native composer.
+    // Start the transfer immediately; copying remains a best-effort fallback.
+    const writing = navigator.clipboard.writeText(data.text).then(() => { copied = true; }).catch(() => {});
     forward(data, copied);
+    await writing;
   }
   on($('copy'), 'click', clickCopy);
   function hideMenu() {
@@ -174,7 +177,7 @@
     if (!mounted || dismissed || pointerHeld || !capture()) return;
     const native = [...document.querySelectorAll('button')].find(button =>
       !button.hasAttribute('data-sidechat-native-action') && /^(向\s*ChatGPT\s*提问|Ask\s*ChatGPT)$/.test(button.textContent.trim()) && button.getClientRects().length);
-    if (native && native.parentElement?.getAttribute('role') === 'presentation') {
+    if (native && native.parentElement && !native.closest('form,nav,header,footer')) {
       if (!nativeAction) {
         nativeAction = document.createElement('button'); nativeAction.type = 'button';
         nativeAction.setAttribute('data-sidechat-native-action', '');
@@ -205,7 +208,7 @@
   function showMenu() {
     if (pointerHeld) return;
     const selected = capture();
-    if (!selected || info?.role === 'receiver') { hideMenu(); return; }
+    if (!selected) { hideMenu(); return; }
     const a = selected.range, b = lastCapture?.range;
     if (!b || a.startContainer !== b.startContainer || a.startOffset !== b.startOffset || a.endContainer !== b.endContainer || a.endOffset !== b.endOffset) nativeMerged = false;
     dismissed = false;
@@ -235,7 +238,7 @@
     queuePromotionDismissal();
     queueName();
     const selected = capture();
-    if (selected && !dismissed && info?.role !== 'receiver') {
+    if (selected && !dismissed) {
       // Mutation observers run before paint: join the toolbar in the same render,
       // rather than making the native button paint alone for an extra frame.
       placeMenu(selected);

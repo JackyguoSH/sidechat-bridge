@@ -18,20 +18,42 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
  const core={};vm.runInNewContext(fs.readFileSync(path.join(root,'bridge-core.js'),'utf8'),core);
  check('selected text alone produces a transfer without a question form',()=>assert.match(core.SidechatCore.buildTransfer({selection:'quote'}).text,/我想问：\n$/));
  check('oversized transfer fails without silently truncating',()=>assert.throws(()=>core.SidechatCore.buildTransfer({selection:'x'.repeat(61000)}),/60,000/));
+ const decodeTransfer=result=>JSON.parse(result.text.split('【主对话参考资料】\n')[1].split('\n\n我想问：')[0]);
+ const smallQuote='7.1 Ancestor\n从 Root 到节点 n 的 Path';
+ const hugeAnchor='INTRO'.repeat(18000)+'\n'+smallQuote+'\n'+'UNRELATED_END'.repeat(12000);
+ const reduced=core.SidechatCore.buildTransfer({selection:smallQuote,messages:[{role:'user',text:'PREVIOUS_QUESTION'},{role:'assistant',text:hugeAnchor}],endIndex:1});
+ const reducedData=decodeTransfer(reduced);
+ check('short selection in a huge answer keeps quote and nearby context within the serialized budget',()=>{
+  assert.ok(reduced.text.length<=60000);assert.equal(reducedData.selected_passage,smallQuote);
+  assert.match(reducedData.coverage,/自动缩减/);assert.equal(reducedData.context[0].text,'PREVIOUS_QUESTION');
+  const excerpt=reducedData.context[1];assert.ok(excerpt.text.includes(smallQuote));assert.equal(excerpt.original_length,hugeAnchor.length);
+  assert.equal(excerpt.text,hugeAnchor.slice(...excerpt.excerpt_range));
+ });
+ const escaped=core.SidechatCore.buildTransfer({selection:'短选区',messages:Array.from({length:6},()=>({role:'assistant',text:'"\\\n😀'.repeat(14000)}))});
+ check('escaped JSON and emoji context shrink without changing the selected passage',()=>{
+  assert.ok(escaped.text.length<=60000);const data=decodeTransfer(escaped);assert.equal(data.selected_passage,'短选区');
+  for(const entry of data.context){assert.ok(!/^[\uDC00-\uDFFF]/.test(entry.text));assert.ok(!/[\uD800-\uDBFF]$/.test(entry.text));}
+ });
+ const selectedOnly=core.SidechatCore.buildTransfer({selection:'短选区',messages:[{role:'assistant',text:'unlocatable '.repeat(10000)}]});
+ check('unlocatable quote remains intact with honest context omission',()=>{
+  const data=decodeTransfer(selectedOnly);assert.equal(data.selected_passage,'短选区');assert.equal(data.context.length,0);assert.match(data.coverage,/省略/);
+ });
+ const lateCutoff=core.SidechatCore.buildTransfer({selection:smallQuote,messages:[{role:'assistant',text:hugeAnchor},{role:'assistant',text:'LATER_MESSAGE_MUST_NOT_LEAK'}],endIndex:0,limit:0});
+ check('automatic reduction keeps the original selection cutoff in all-history mode',()=>assert.ok(!lateCutoff.text.includes('LATER_MESSAGE_MUST_NOT_LEAK')));
  const browser=await chromium.launch({headless:true,executablePath:process.env.CHROME_PATH || (process.platform==='darwin' && fs.existsSync('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome') ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : undefined),args:['--no-first-run']});
  try{
-  const pages=new Map(),tabs=new Map(),local={},session={},injections=new Map();let listener,newTabs=0,installed,startup,removed,allowCreate=false;const creates=[];
+  const pages=new Map(),tabs=new Map(),local={},session={},injections=new Map();let listener,newTabs=0,installed,startup,removed,activated,allowCreate=false;const creates=[];
   const info=id=>({...tabs.get(id),url:pages.get(id)?.url()||tabs.get(id).url});
   const relay=(msg,sender={})=>new Promise(resolve=>listener(msg,sender,resolve));
   const send=async(id,msg)=>pages.get(id).evaluate(msg=>new Promise(resolve=>{let replied=false;for(const fn of window.listeners)fn(msg,{},value=>{if(!replied){replied=true;resolve(value)}});if(!replied && !window.listeners.length)resolve(null)}),msg);
   const area=obj=>({get:async name=>({[name]:structuredClone(obj[name])}),set:async val=>Object.assign(obj,structuredClone(val)),remove:async name=>{for(const item of Array.isArray(name)?name:[name])delete obj[item]}});
-  const chrome={storage:{local:area(local),session:area(session)},runtime:{getManifest:()=>({version:'0.5.6'}),onInstalled:{addListener:fn=>installed=fn},onStartup:{addListener:fn=>startup=fn},onMessage:{addListener:fn=>listener=fn}},scripting:{executeScript:async({target,files})=>{injections.set(target.tabId,(injections.get(target.tabId)||0)+1);for(const name of files)await pages.get(target.tabId).addScriptTag({path:path.join(root,name)})}},tabs:{get:async id=>{if(!tabs.has(id))throw Error('closed');return info(id)},query:async query=>[...tabs.keys()].map(info).filter(tab=>(query.windowId===undefined||tab.windowId===query.windowId)&&tab.url.startsWith('https://chatgpt.com/')),sendMessage:send,update:async(id,change)=>{Object.assign(tabs.get(id),change);return info(id)},createSplit:async()=>{},onRemoved:{addListener:fn=>removed=fn},create:async properties=>{assert.ok(allowCreate,'must not create tabs without explicit action');newTabs++;creates.push(properties);const id=100+newTabs;await make(id,properties.url,targetHTML.replace('这里为什么要补零？',''),{windowId:properties.windowId,splitViewId:99,index:tabs.get(properties.splitWithTabId).index+1,bootstrap:false});tabs.get(properties.splitWithTabId).splitViewId=99;return info(id)},reload:async()=>{throw Error('must not reload live drafts')}}};
+  const chrome={storage:{local:area(local),session:area(session)},runtime:{getManifest:()=>({version:'0.5.8'}),onInstalled:{addListener:fn=>installed=fn},onStartup:{addListener:fn=>startup=fn},onMessage:{addListener:fn=>listener=fn}},scripting:{executeScript:async({target,files})=>{injections.set(target.tabId,(injections.get(target.tabId)||0)+1);for(const name of files)await pages.get(target.tabId).addScriptTag({path:path.join(root,name)})}},tabs:{onActivated:{addListener:fn=>activated=fn},get:async id=>{if(!tabs.has(id))throw Error('closed');return info(id)},query:async query=>[...tabs.keys()].map(info).filter(tab=>(query.windowId===undefined||tab.windowId===query.windowId)&&tab.url.startsWith('https://chatgpt.com/')),sendMessage:send,update:async(id,change)=>{Object.assign(tabs.get(id),change);return info(id)},createSplit:async()=>{},onRemoved:{addListener:fn=>removed=fn},create:async properties=>{assert.ok(allowCreate,'must not create tabs without explicit action');newTabs++;creates.push(properties);const id=100+newTabs;await make(id,properties.url,targetHTML.replace('这里为什么要补零？',''),{windowId:properties.windowId,splitViewId:99,index:tabs.get(properties.splitWithTabId).index+1,bootstrap:false});tabs.get(properties.splitWithTabId).splitViewId=99;return info(id)},reload:async()=>{throw Error('must not reload live drafts')}}};
   vm.runInNewContext(fs.readFileSync(path.join(root,'background.js'),'utf8'),{chrome,URL,Number,Promise,Date,setTimeout});
   async function make(id,url,html,extra={}){
    const page=await browser.newPage();pages.set(id,page);tabs.set(id,{id,url,index:id-1,windowId:1,splitViewId:-1,...extra});
    await page.route('https://chatgpt.com/**',route=>route.fulfill({contentType:'text/html; charset=utf-8',body:html}));
    await page.exposeFunction('relay',msg=>relay(msg,{tab:info(id)}));await page.goto(url);
-   await page.evaluate(()=>{window.listeners=[];window.nativeSends=0;window.__extensionVersion='0.5.6';document.querySelector('[data-testid="send-button"]')?.addEventListener('click',()=>window.nativeSends++);window.chrome={runtime:{id:'test-extension',getManifest:()=>({version:window.__extensionVersion}),sendMessage:msg=>window.relay(msg),onMessage:{addListener:fn=>window.listeners.push(fn),removeListener:fn=>{window.listeners=window.listeners.filter(item=>item!==fn)}}}}});
+   await page.evaluate(()=>{window.listeners=[];window.nativeSends=0;window.__extensionVersion='0.5.8';document.querySelector('[data-testid="send-button"]')?.addEventListener('click',()=>window.nativeSends++);window.chrome={runtime:{id:'test-extension',getManifest:()=>({version:window.__extensionVersion}),sendMessage:msg=>window.relay(msg),onMessage:{addListener:fn=>window.listeners.push(fn),removeListener:fn=>{window.listeners=window.listeners.filter(item=>item!==fn)}}}}});
    if(extra.bootstrap!==false)for(const name of ['bridge-core.js','dom-adapter.js','content.js'])await page.addScriptTag({path:path.join(root,name)});
    return page;
   }
@@ -109,7 +131,7 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
   await target.waitForFunction(()=>document.getElementById('prompt-textarea').innerText.includes('modern question 0'));
   const headingFallback=await make(6,'https://chatgpt.com/c/modern-fallback',modernHTML.replace(/ data-chatgpt-search-unit-key="[^"]+"/g,''));
   const fallbackSnapshot=await headingFallback.evaluate(()=>SidechatDOM.snapshot({endNode:document.getElementById('m3'),text:'quote'},6));
-  check('talvt turn fallback separates the two messages in each turn',()=>{assert.equal(fallbackSnapshot.mode,'talvt');assert.equal(fallbackSnapshot.messages.length,6);assert.equal(fallbackSnapshot.endIndex,3)});
+  check('talvt turn fallback separates the two messages in each turn',()=>{assert.equal(fallbackSnapshot.mode,'talvt');assert.equal(fallbackSnapshot.messages.length,4);assert.equal(fallbackSnapshot.endIndex,3)});
   const boundary=await modern.evaluate(()=>{const node=document.getElementById('m3');const unit=node.parentElement;const wrapper=unit.parentElement;const range=document.createRange();range.setStart(node.firstChild,0);range.setEnd(wrapper,[...wrapper.childNodes].indexOf(unit)+1);return SidechatDOM.snapshot({endNode:wrapper,range,text:'quote'},6)});
   check('range ending at a wrapper boundary keeps the correct preceding context',()=>assert.equal(boundary.endIndex,3));
   const nativeHTML=modernHTML+'<div id="native-toolbar" role="presentation" style="position:fixed;top:20px;left:30px;display:flex;border:1px solid rgb(220,220,220);border-radius:8px;background:white;box-shadow:0 4px 12px #0002"><button type="button" id="native-ask" style="font:400 14px/18px system-ui;height:28px;padding:0 6px;border:0;background:transparent">向 ChatGPT 提问</button></div>';
@@ -149,7 +171,7 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
   await native.addScriptTag({path:path.join(root,'content.js')});
   assert.equal(await native.locator('#sidechat-bridge').count(),1);assert.equal(await native.locator('[data-sidechat-native-action]').count(),1);
   check('same-version reinjection does not duplicate the menu',()=>{});
-  await native.evaluate(()=>window.__extensionVersion='0.5.7');await native.addScriptTag({path:path.join(root,'content.js')});await select(native);
+  await native.evaluate(()=>window.__extensionVersion='0.5.9');await native.addScriptTag({path:path.join(root,'content.js')});await select(native);
   assert.equal(await native.locator('#sidechat-bridge').count(),1);assert.equal(await native.locator('[data-sidechat-native-action]').count(),1);
   assert.equal(await native.evaluate(()=>window.listeners.length),1);
   check('new-version injection disposes old listeners and UI',()=>{});
@@ -295,6 +317,50 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
   await promo.addScriptTag({path:path.join(root,'content.js')});await promo.locator('#flat-upgrade').waitFor({state:'hidden'});
   assert.equal(await promo.evaluate(()=>window.promoClicks),0);
   check('reinjection reapplies hiding without any native clicks',()=>{});
+  // Native split order is not a reliable left/right identity. Explicit actions
+  // must work from either pane while ordinary receiver copying stays native.
+  const splitA=await make(51,'https://chatgpt.com/c/manual-a',sourceHTML,{windowId:51,splitViewId:51,index:1});
+  const splitB=await make(52,'https://chatgpt.com/c/manual-b',sourceHTML,{windowId:51,splitViewId:51,index:0});
+  await relay({type:'PREFS',autoCopy:false,limit:6,receiverId:null});
+  await select(splitA);
+  assert.equal((await relay({type:'INFO'},{tab:info(51)})).role,'receiver');
+  assert.ok(await splitA.locator('#copy').isVisible());
+  await splitA.evaluate(()=>document.getElementById('prompt-textarea').value='existing source draft');
+  await splitB.evaluate(()=>document.getElementById('prompt-textarea').value='other pane question');
+  // Simulate Chrome denying execCommand and never settling clipboard permission.
+  await splitA.evaluate(()=>{
+   document.execCommand=()=>false;
+   Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:()=>new Promise(()=>{})}});
+  });
+  const relayStart=Date.now();
+  await splitA.locator('#copy').click();
+  await splitB.waitForFunction(()=>document.getElementById('prompt-textarea').value.includes('【主对话参考资料】'),{},{timeout:1200});
+  check('manual split action works from the receiver side despite reversed tab order and stalled clipboard',()=>assert.ok(Date.now()-relayStart<1200));
+  assert.equal(await splitA.locator('#prompt-textarea').inputValue(),'existing source draft');
+  assert.equal(await splitB.evaluate(()=>window.nativeSends),0);
+  const changedToolbar=await make(53,'https://chatgpt.com/c/new-toolbar',modernHTML+'<div id="current-toolbar"><button>向 ChatGPT 提问</button></div>',{windowId:53});
+  await select(changedToolbar);
+  check('native toolbar without presentation role receives the sidechat action',()=>{});
+  assert.ok(await changedToolbar.locator('#current-toolbar [data-sidechat-native-action]').isVisible());
+  const bounded=await make(54,'https://chatgpt.com/c/large-history','<main>'+Array.from({length:400},(_,i)=>`<article data-turn="assistant"><p id="large${i}">history ${i}</p></article>`).join('')+'</main>',{windowId:54});
+  const snapshotStats=await bounded.evaluate(()=>{
+   // Unselected messages throw if their child text is traversed at all.
+   for(let i=0;i<400;i++)if(i<194||i>199)Object.defineProperty(document.getElementById('large'+i).firstChild,'textContent',{get(){throw Error('unselected history read')}});
+   const start=performance.now(),result=SidechatDOM.snapshot({endNode:document.getElementById('large199'),text:'history 199'},6);
+   return {ms:performance.now()-start,texts:result.messages.map(m=>m.text),endIndex:result.endIndex};
+  });
+  check('long history reads only six selected context messages and no later replies',()=>{assert.equal(snapshotStats.texts.length,6);assert.equal(snapshotStats.texts[0],'history 194');assert.equal(snapshotStats.endIndex,5)});
+  const focusMs=await splitB.evaluate(async()=>{
+   window.requestAnimationFrame=()=>0;
+   const start=performance.now();await SidechatDOM.focusComposerEnd();return performance.now()-start;
+  });
+  check('focus completes without waiting for inactive-pane animation frames',()=>assert.ok(focusMs<500,`focus took ${focusMs}ms`));
+  const returned=await make(55,'https://chatgpt.com/c/return-after-update',targetHTML,{windowId:55,bootstrap:false});
+  activated({tabId:55});
+  await returned.waitForFunction(()=>window.listeners.length===1);
+  check('returning to an already-open tab reconnects updated scripts without changing drafts',()=>{});
+  assert.equal(await returned.locator('#prompt-textarea').inputValue(),'这里为什么要补零？');
+  console.log('Performance (synthetic):',JSON.stringify({contextMs:snapshotStats.ms,stalledFrameFocusMs:focusMs}));
   console.log(`Completed ${passed} checks.`);
  }finally{await browser.close()}
 })().catch(error=>{console.error(error);process.exitCode=1});

@@ -70,7 +70,14 @@ async function prefs() {
   const [local, session] = await Promise.all([chrome.storage.local.get('prefs'), chrome.storage.session.get('receiverId')]);
   return { autoCopy: true, limit: 6, ...local.prefs, receiverId: session.receiverId || null };
 }
-async function resolve(source, config) {
+async function resolve(source, config, explicit = false) {
+  // An explicit selection action is directional: use the other native split
+  // pane regardless of tab order or which pane was previously the receiver.
+  if (explicit && !config.receiverId && Number.isInteger(source.splitViewId) && source.splitViewId >= 0) {
+    const peers = (await chrome.tabs.query({ windowId: source.windowId, url: 'https://chatgpt.com/*' }))
+      .filter(tab => tab.id !== source.id && tab.splitViewId === source.splitViewId);
+    if (peers.length === 1) return { role: 'source', target: peers[0], reason: '使用当前分屏的另一侧。' };
+  }
   if (source.id === config.receiverId) return { role: 'receiver', target: null, reason: '当前页是右侧接收页，复制保持原样。' };
   const metadata = (await chrome.storage.session.get(nameKey(source.id)))[nameKey(source.id)];
   if (metadata) return { role: 'receiver', target: null, reason: '当前页是扩展创建的侧聊，复制保持原样。' };
@@ -127,7 +134,7 @@ async function handle(message, sender) {
     const source = await chrome.tabs.get(sender.tab.id);
     if (key(source.url) !== message.sourceUrl) throw new Error('主对话刚刚切换，请重新选择文字。');
     if (typeof message.text !== 'string' || !message.text.trim() || message.text.length > 60000) throw new Error('复制内容为空或过长。');
-    const resolved = await resolve(source, await prefs());
+    const resolved = await resolve(source, await prefs(), message.createIfNeeded === true);
     let receiver = resolved.target;
     if (!receiver && resolved.role !== 'receiver' && message.createIfNeeded === true) receiver = await createSidechat(source);
     if (!receiver) throw new Error(resolved.reason + ' 点击“在侧边聊天中提问”可自动创建侧聊。');
@@ -156,6 +163,15 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
 });
 chrome.runtime.onInstalled.addListener(() => { connectOpenPages().catch(() => {}); });
 chrome.runtime.onStartup.addListener(() => { connectOpenPages().catch(() => {}); });
+// Reconnect already-open pages when the user returns after an extension update.
+// This does not navigate/reload pages or change drafts, focus, or tab selection.
+chrome.tabs.onActivated?.addListener(({ tabId }) => { connectPage(tabId).catch(() => {}); });
+chrome.windows?.onFocusChanged?.addListener(windowId => {
+  if (windowId < 0) return;
+  chrome.tabs.query({ windowId, highlighted: true, url: 'https://chatgpt.com/*' })
+    .then(tabs => Promise.allSettled(tabs.map(tab => connectPage(tab.id))))
+    .catch(() => {});
+});
 chrome.tabs.onRemoved.addListener(tabId => {
   chrome.storage.session.remove([pairKey(tabId), nameKey(tabId)]).catch(() => {});
 });

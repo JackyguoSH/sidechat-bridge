@@ -2,7 +2,13 @@
   const ROLE = '[data-message-author-role="user"],[data-message-author-role="assistant"]';
   const TURN = '[data-testid^="conversation-turn-"],[data-turn="user"],[data-turn="assistant"],article[data-turn-id],article[data-testid*="turn"]';
   const excluded = node => !!node.closest('#sidechat-bridge,nav,header,footer,form,[contenteditable="true"],textarea');
-  const outermost = nodes => nodes.filter(node => !nodes.some(parent => parent !== node && parent.contains(node)));
+  const outermost = nodes => {
+    const candidates = new Set(nodes);
+    return nodes.filter(node => {
+      for (let parent = node.parentElement; parent; parent = parent.parentElement) if (candidates.has(parent)) return false;
+      return true;
+    });
+  };
   const root = () => document.querySelector('main,[role="main"]') || document.body;
   function roleOf(node) {
     return node.getAttribute('data-message-author-role') || node.getAttribute('data-turn') ||
@@ -67,8 +73,12 @@
       if (index >= 0) endIndex = index;
       else items = []; // Do not attach unrelated later messages when the anchor is unknown.
     } else if (capture) items = [];
-    const messages = items.map(item => ({ role: item.role, text: text(item.node) }));
-    return { messages, endIndex, limit, selection: capture?.text || '', mode: found.mode };
+    // Bound the DOM work before reading text. Long unrelated history and later
+    // replies must never be traversed merely to transfer the last six messages.
+    const end = Number.isInteger(endIndex) ? endIndex + 1 : items.length;
+    const chosen = items.slice(limit === 0 ? 0 : Math.max(0, end - limit), end);
+    const messages = chosen.map(item => ({ role: item.role, text: text(item.node) }));
+    return { messages, endIndex: Number.isInteger(endIndex) ? messages.length - 1 : undefined, limit, selection: capture?.text || '', mode: found.mode };
   }
   function editor() {
     return [...document.querySelectorAll('#prompt-textarea,textarea[data-testid="prompt-textarea"],main [contenteditable="true"][role="textbox"],textarea[placeholder]')]
@@ -101,7 +111,12 @@
     try {
       positionAtEnd(node);
       // Let the native editor finish its input render and the receiving split pane activate.
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      // Background and inactive split panes can throttle animation frames for
+      // seconds. Repair focus on a bounded timer as well as the next two frames.
+      await new Promise(resolve => {
+        const timer = setTimeout(resolve, 32);
+        requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(timer); resolve(); }));
+      });
       if (!node.isConnected || interrupted || editorText(node) !== initial) return;
       positionAtEnd(node);
       await new Promise(resolve => setTimeout(resolve, 100));
