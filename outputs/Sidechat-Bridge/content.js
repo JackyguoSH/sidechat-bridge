@@ -114,7 +114,7 @@
   function capture() {
     if (!isAlive()) return null;
     const selection = window.getSelection();
-    if (!selection || selection.isCollapsed || !selection.toString().trim()) return null;
+    if (!selection || selection.isCollapsed) return null;
     const nearest = node => node?.nodeType === Node.ELEMENT_NODE ? node : node?.parentElement;
     const a = nearest(selection.anchorNode), b = nearest(selection.focusNode);
     if (!a || !b || [a,b].some(node => node.closest('nav,header,footer,textarea,button,[contenteditable="true"],#sidechat-bridge'))) return null;
@@ -123,9 +123,19 @@
     const root = dom.root();
     if (!root.contains(a) || !root.contains(b)) return null;
     const range = selection.getRangeAt(0);
+    let text = selection.toString().trim();
+    let rect = range.getBoundingClientRect();
+    const formula = a.closest('.katex');
+    // KaTeX box/layout spans can produce an empty, zero-size DOM range even
+    // while ChatGPT shows its native selection menu for the formula.
+    if (formula && formula === b.closest('.katex') && (!text || !rect.width || !rect.height)) {
+      text = dom.text(formula);
+      rect = formula.getBoundingClientRect();
+    }
+    if (!text) return null;
     let endNode = range.endContainer;
     if (endNode.nodeType === Node.ELEMENT_NODE && range.endOffset > 0) endNode = endNode.childNodes[range.endOffset - 1] || endNode;
-    return { text: selection.toString().trim(), endNode, range: range.cloneRange(), rect: range.getBoundingClientRect(), url: core.pageKey(location.href) };
+    return { text, endNode, range: range.cloneRange(), rect, url: core.pageKey(location.href) };
   }
   function bundle(remember = false) {
     const selected = capture() || (remember && lastCapture?.url === core.pageKey(location.href) ? lastCapture : null);
@@ -173,10 +183,26 @@
     dismissed = true; clearTimeout(fallbackTimer);
     $('menu').hidden = true; if (nativeAction) nativeAction.hidden = true;
   }
+  function syncMenuTheme(selected) {
+    // Rendered colors also cover themes applied without ChatGPT's `dark` class.
+    let node = selected.range.startContainer;
+    if (node.nodeType !== Node.ELEMENT_NODE) node = node.parentElement;
+    const foreground = getComputedStyle(node).color;
+    for (; node; node = node.parentElement) {
+      const channels = getComputedStyle(node).backgroundColor.match(/[\d.]+/g)?.map(Number);
+      if (!channels || (channels.length === 4 && channels[3] < 0.95)) continue;
+      const brightness = channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
+      host.toggleAttribute('data-dark', brightness < 128);
+      return;
+    }
+    const channels = foreground.match(/[\d.]+/g)?.map(Number);
+    const lightText = channels && channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722 > 160;
+    host.toggleAttribute('data-dark', lightText || getComputedStyle(document.documentElement).colorScheme === 'dark' || document.documentElement.classList.contains('dark'));
+  }
   function placeMenu(selected, allowFallback = false) {
     if (!mounted || dismissed || pointerHeld || !capture()) return;
-    const native = [...document.querySelectorAll('button')].find(button =>
-      !button.hasAttribute('data-sidechat-native-action') && /^(向\s*ChatGPT\s*提问|Ask\s*ChatGPT)$/.test(button.textContent.trim()) && button.getClientRects().length);
+    const native = [...document.querySelectorAll('button,[role="button"]')].find(button =>
+      !button.hasAttribute('data-sidechat-native-action') && /^(向\s*ChatGPT\s*提问|Ask\s*ChatGPT)$/.test((button.getAttribute('aria-label') || button.innerText || '').trim()) && button.getClientRects().length);
     if (native && native.parentElement && !native.closest('form,nav,header,footer')) {
       if (!nativeAction) {
         nativeAction = document.createElement('button'); nativeAction.type = 'button';
@@ -199,7 +225,8 @@
     }
     if (nativeAction) nativeAction.hidden = true;
     // A native toolbar closing must not turn into a standalone fallback for its old selection.
-    if (nativeMerged || !allowFallback) { $('menu').hidden = true; return; }
+    if (nativeMerged || (!allowFallback && $('menu').hidden)) { $('menu').hidden = true; return; }
+    syncMenuTheme(selected);
     const menu = $('menu'); menu.hidden = false;
     const width = menu.getBoundingClientRect().width;
     menu.style.left = Math.max(8, Math.min(innerWidth - width - 8, selected.rect.left + Math.min(selected.rect.width, 450) / 2 - width / 2)) + 'px';
@@ -213,7 +240,6 @@
     if (!b || a.startContainer !== b.startContainer || a.startOffset !== b.startOffset || a.endContainer !== b.endContainer || a.endOffset !== b.endOffset) nativeMerged = false;
     dismissed = false;
     lastCapture = selected;
-    host.toggleAttribute('data-dark', document.documentElement.classList.contains('dark'));
     placeMenu(selected);
     clearTimeout(fallbackTimer);
     if (!nativeMerged) fallbackTimer = setTimeout(() => { const current = capture(); if (current) placeMenu(current, true); }, 120);
@@ -245,6 +271,7 @@
     } else if (!selected) hideMenu();
   });
   menuObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'data-state', 'aria-label', 'data-sidechat-promotion-hidden'] });
+  menuObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style', 'data-theme'] });
   function onMessage(message, sender, respond) {
     if (message.type === 'SIDEBRIDGE_PING') { respond({ ok: true, version, editorReady: !!dom.editor() }); return; }
     if (message.type === 'SIDECHAT_CONFIG') { configureName(message.sidechat); respond({ ok: true }); return; }
