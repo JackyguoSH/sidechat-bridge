@@ -200,10 +200,14 @@
     host.toggleAttribute('data-dark', lightText || getComputedStyle(document.documentElement).colorScheme === 'dark' || document.documentElement.classList.contains('dark'));
   }
   function placeMenu(selected, allowFallback = false) {
-    if (!mounted || dismissed || pointerHeld || !capture()) return;
+    if (!mounted || dismissed || pointerHeld) return;
+    const askLabel = /^(?:向\s*ChatGPT\s*提问|(?:询问|詢問)\s*ChatGPT|Ask\s*ChatGPT)$/i;
     const native = [...document.querySelectorAll('button,[role="button"]')].find(button =>
-      !button.hasAttribute('data-sidechat-native-action') && /^(向\s*ChatGPT\s*提问|Ask\s*ChatGPT)$/.test((button.getAttribute('aria-label') || button.innerText || '').trim()) && button.getClientRects().length);
-    if (native && native.parentElement && !native.closest('form,nav,header,footer')) {
+      !button.hasAttribute('data-sidechat-native-action') &&
+      !button.closest('form,nav,header,footer,[contenteditable="true"],[aria-hidden="true"]') &&
+      [button.getAttribute('aria-label'), button.textContent].some(label => askLabel.test(label?.trim() || '')) &&
+      button.getClientRects().length && getComputedStyle(button).visibility === 'visible');
+    if (native?.parentElement) {
       if (!nativeAction) {
         nativeAction = document.createElement('button'); nativeAction.type = 'button';
         nativeAction.setAttribute('data-sidechat-native-action', '');
@@ -228,9 +232,11 @@
     if (nativeMerged || (!allowFallback && $('menu').hidden)) { $('menu').hidden = true; return; }
     syncMenuTheme(selected);
     const menu = $('menu'); menu.hidden = false;
-    const width = menu.getBoundingClientRect().width;
+    const { width, height } = menu.getBoundingClientRect();
     menu.style.left = Math.max(8, Math.min(innerWidth - width - 8, selected.rect.left + Math.min(selected.rect.width, 450) / 2 - width / 2)) + 'px';
-    menu.style.top = Math.max(6, selected.rect.top > 38 ? selected.rect.top - 36 : Math.min(innerHeight - 36, selected.rect.bottom + 7)) + 'px';
+    // Leave the space above the selection to ChatGPT's toolbar.
+    const below = selected.rect.bottom + 7;
+    menu.style.top = Math.max(6, below + height + 6 <= innerHeight ? below : selected.rect.top - height - 7) + 'px';
   }
   function showMenu() {
     if (pointerHeld) return;
@@ -270,7 +276,7 @@
       placeMenu(selected);
     } else if (!selected) hideMenu();
   });
-  menuObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'data-state', 'aria-label', 'data-sidechat-promotion-hidden'] });
+  menuObserver.observe(document.body, { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'role', 'data-state', 'aria-hidden', 'aria-label', 'data-sidechat-promotion-hidden'] });
   menuObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style', 'data-theme'] });
   function onMessage(message, sender, respond) {
     if (message.type === 'SIDEBRIDGE_PING') { respond({ ok: true, version, editorReady: !!dom.editor() }); return; }

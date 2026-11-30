@@ -1,6 +1,6 @@
 {
   "name": "chatgpt-sidechat",
-  "version": "0.5.10",
+  "version": "0.5.11",
   "private": true,
   "description": "Context-aware native sidechat workflow for ChatGPT in Chrome.",
   "scripts": {
