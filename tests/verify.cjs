@@ -47,13 +47,17 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
   const relay=(msg,sender={})=>new Promise(resolve=>listener(msg,sender,resolve));
   const send=async(id,msg)=>pages.get(id).evaluate(msg=>new Promise(resolve=>{let replied=false;for(const fn of window.listeners)fn(msg,{},value=>{if(!replied){replied=true;resolve(value)}});if(!replied && !window.listeners.length)resolve(null)}),msg);
   const area=obj=>({get:async name=>({[name]:structuredClone(obj[name])}),set:async val=>Object.assign(obj,structuredClone(val)),remove:async name=>{for(const item of Array.isArray(name)?name:[name])delete obj[item]}});
-  const chrome={storage:{local:area(local),session:area(session)},runtime:{getManifest:()=>({version:'0.5.11'}),onInstalled:{addListener:fn=>installed=fn},onStartup:{addListener:fn=>startup=fn},onMessage:{addListener:fn=>listener=fn}},scripting:{executeScript:async({target,files})=>{injections.set(target.tabId,(injections.get(target.tabId)||0)+1);for(const name of files)await pages.get(target.tabId).addScriptTag({path:path.join(root,name)})}},tabs:{onActivated:{addListener:fn=>activated=fn},get:async id=>{if(!tabs.has(id))throw Error('closed');return info(id)},query:async query=>[...tabs.keys()].map(info).filter(tab=>(query.windowId===undefined||tab.windowId===query.windowId)&&tab.url.startsWith('https://chatgpt.com/')),sendMessage:send,update:async(id,change)=>{Object.assign(tabs.get(id),change);return info(id)},createSplit:async()=>{},onRemoved:{addListener:fn=>removed=fn},create:async properties=>{assert.ok(allowCreate,'must not create tabs without explicit action');newTabs++;creates.push(properties);const id=100+newTabs;await make(id,properties.url,targetHTML.replace('这里为什么要补零？',''),{windowId:properties.windowId,splitViewId:99,index:tabs.get(properties.splitWithTabId).index+1,bootstrap:false});tabs.get(properties.splitWithTabId).splitViewId=99;return info(id)},reload:async()=>{throw Error('must not reload live drafts')}}};
+  let activeId=1;
+  const updatePrefs=(tabId,patch)=>relay({type:'PREFS',tabId,pageUrl:new URL(info(tabId).url).origin+new URL(info(tabId).url).pathname.replace(/\/$/,''),...patch});
+  const settings=async id=>(await relay({type:'INFO'},{tab:info(id)})).config;
+  const pair=(a,b)=>{tabs.get(a).splitViewId=tabs.get(b).splitViewId=a*1000+b};
+  const chrome={storage:{local:area(local),session:area(session)},runtime:{getManifest:()=>({version:'0.7.2'}),onInstalled:{addListener:fn=>installed=fn},onStartup:{addListener:fn=>startup=fn},onMessage:{addListener:fn=>listener=fn}},scripting:{executeScript:async({target,files})=>{injections.set(target.tabId,(injections.get(target.tabId)||0)+1);for(const name of files)await pages.get(target.tabId).addScriptTag({path:path.join(root,name)})}},tabs:{onActivated:{addListener:fn=>activated=fn},get:async id=>{if(!tabs.has(id))throw Error('closed');return info(id)},query:async query=>[...tabs.keys()].map(info).filter(tab=>(!query.active||tab.id===activeId)&&(query.windowId===undefined||tab.windowId===query.windowId)&&tab.url.startsWith('https://chatgpt.com/')),sendMessage:send,update:async(id,change)=>{Object.assign(tabs.get(id),change);return info(id)},createSplit:async()=>{},onRemoved:{addListener:fn=>removed=fn},create:async properties=>{assert.ok(allowCreate,'must not create tabs without explicit action');newTabs++;creates.push(properties);const id=100+newTabs;await make(id,properties.url,targetHTML.replace('这里为什么要补零？',''),{windowId:properties.windowId,splitViewId:99,index:tabs.get(properties.splitWithTabId).index+1,bootstrap:false});tabs.get(properties.splitWithTabId).splitViewId=99;return info(id)},reload:async()=>{throw Error('must not reload live drafts')}}};
   vm.runInNewContext(fs.readFileSync(path.join(root,'background.js'),'utf8'),{chrome,URL,Number,Promise,Date,setTimeout});
   async function make(id,url,html,extra={}){
    const page=await browser.newPage();pages.set(id,page);tabs.set(id,{id,url,index:id-1,windowId:1,splitViewId:-1,...extra});
    await page.route('https://chatgpt.com/**',route=>route.fulfill({contentType:'text/html; charset=utf-8',body:html}));
    await page.exposeFunction('relay',msg=>relay(msg,{tab:info(id)}));await page.goto(url);
-   await page.evaluate(()=>{window.listeners=[];window.nativeSends=0;window.__extensionVersion='0.5.11';document.querySelector('[data-testid="send-button"]')?.addEventListener('click',()=>window.nativeSends++);window.chrome={runtime:{id:'test-extension',getManifest:()=>({version:window.__extensionVersion}),sendMessage:msg=>window.relay(msg),onMessage:{addListener:fn=>window.listeners.push(fn),removeListener:fn=>{window.listeners=window.listeners.filter(item=>item!==fn)}}}}});
+   await page.evaluate(()=>{window.listeners=[];window.nativeSends=0;window.__extensionVersion='0.7.2';document.querySelector('[data-testid="send-button"]')?.addEventListener('click',()=>window.nativeSends++);window.chrome={runtime:{id:'test-extension',getManifest:()=>({version:window.__extensionVersion}),sendMessage:msg=>{if(msg.type==="TRANSFER")window.lastTransfer=msg;return window.relay(msg)},onMessage:{addListener:fn=>window.listeners.push(fn),removeListener:fn=>{window.listeners=window.listeners.filter(item=>item!==fn)}}}}});
    if(extra.bootstrap!==false)for(const name of ['bridge-core.js','dom-adapter.js','content.js'])await page.addScriptTag({path:path.join(root,name)});
    return page;
   }
@@ -62,18 +66,35 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
    await page.locator('#menu:not([hidden]),[data-sidechat-native-action]:not([hidden])').first().waitFor({state:'visible'});
   }
   const copy=page=>page.evaluate(()=>{const dt=new DataTransfer();dt.setData('text/plain','plain selection');const e=new ClipboardEvent('copy',{clipboardData:dt,bubbles:true,cancelable:true});document.dispatchEvent(e);return{text:dt.getData('text/plain'),prevented:e.defaultPrevented}});
+  const ask=async page=>{
+   await page.evaluate(()=>{window.lastTransfer=null});
+   await page.locator('#copy:visible,[data-sidechat-native-action]:visible').first().click();
+   return page.evaluate(()=>window.lastTransfer);
+  };
+  local.prefs={mode:'native',limit:3,autoCopy:true};
+  const legacy=(await relay({type:'INFO'},{tab:{id:200,url:'https://chatgpt.com/c/legacy'}})).config;
+  check('legacy native mode remains off and discards old copy preference',()=>{
+   assert.equal(legacy.enabled,false);assert.equal(legacy.limit,3);assert.equal(legacy.autoCopy,undefined);
+  });
+  local.prefs={autoCopy:true};
   const source=await make(1,'https://chatgpt.com/c/main',sourceHTML,{splitViewId:9});
   const target=await make(2,'https://chatgpt.com/',targetHTML,{splitViewId:9});
   await make(3,'https://chatgpt.com/c/old-background','<main>old tab</main>');
   let result=await relay({type:'INFO'},{tab:info(1)});
-  check('native split peer wins over unrelated old tabs',()=>assert.equal(result.target.id,2));
+  assert.equal(result.config.enabled,true);
   check('there is no custom chat sidebar',()=>{});assert.equal(await source.locator('#drawer').count(),0);
   await select(source);
-  const copied=await copy(source);
-  check('copy enriches clipboard with context and selected passage',()=>{assert.equal(copied.prevented,true);assert.match(copied.text,/【主对话参考资料】/);assert.match(copied.text,/message 3/)});
+  assert.deepEqual(await copy(source),{text:'plain selection',prevented:false});
+  assert.equal(await source.evaluate(()=>window.lastTransfer),undefined);
+  assert.equal(await target.locator('#prompt-textarea').inputValue(),'这里为什么要补零？');
+  check('ordinary copy leaves clipboard and peer untouched even with legacy autoCopy enabled',()=>{});
+  assert.equal(await source.locator('#copy').textContent(),'Sidechat');
+  const copied=await ask(source);
+  check('explicit action includes context and selected passage',()=>{assert.equal(copied.createIfNeeded,true);assert.match(copied.text,/【主对话参考资料】/);assert.match(copied.text,/message 3/)});
   check('selected message cuts off later context',()=>{assert.ok(!copied.text.includes('message 4'));assert.ok(copied.text.includes('message 0'))});
   check('context keeps TeX and code without duplicate math',()=>{assert.match(copied.text,/const n = 8;/);assert.ok(copied.text.includes('n^{\\\\log_2 7}'));assert.ok(!copied.text.includes('DUPLICATE'))});
   await target.waitForFunction(()=>document.getElementById('prompt-textarea').value.startsWith('我从另一个对话'));
+  check('native split peer wins over unrelated old tabs',()=>assert.equal(newTabs,0));
   let text=await target.locator('#prompt-textarea').inputValue();
   check('native right input receives context before existing question',()=>{assert.equal(text,copied.text+'这里为什么要补零？');assert.ok(text.endsWith('这里为什么要补零？'))});
   check('source native draft stays intact',()=>{});assert.equal(await source.locator('#prompt-textarea').inputValue(),'左侧原草稿');
@@ -82,6 +103,19 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
   check('neither page is automatically submitted',()=>{});assert.equal(await source.evaluate(()=>window.nativeSends),0);assert.equal(await target.evaluate(()=>window.nativeSends),0);
   const sourceInfo={tab:info(1)};
   result=await relay({type:'TRANSFER',sourceUrl:'https://chatgpt.com/c/main',text:copied.text},sourceInfo);
+  const diagnostic = await relay({type:'TRANSFER_TIMINGS'});
+  check('timings report completed stages without storing conversation data',()=>{
+   const entry=diagnostic.timings[0];
+   assert.equal(entry.ok,true);
+   assert.ok(entry.at<=entry.target && entry.target<=entry.ready && entry.ready<=entry.pasted && entry.pasted<=entry.finished);
+   assert.ok(Number.isInteger(entry.editorMs));
+   assert.equal(entry.characters,copied.text.length);
+   const inserted=diagnostic.timings.find(timing=>Number.isInteger(timing.insertMs));
+   assert.ok(inserted && Number.isInteger(inserted.focusMs) && Number.isInteger(inserted.verifyMs));
+   assert.ok(Object.values(entry).every(value=>typeof value==='number' || typeof value==='boolean'));
+  });
+  assert.equal((await relay({type:'TRANSFER_TIMINGS'},sourceInfo)).ok,false);
+
   check('repeating same transfer avoids duplicate insertion',()=>assert.equal(result.alreadyPresent,true));
   assert.equal(await source.locator('#toast').isVisible(),false);assert.equal(await target.locator('#toast').isVisible(),false);
   check('successful transfers stay silent on both pages',()=>{});
@@ -91,22 +125,103 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
   await select(source);await source.locator('#copy').click();
   await target.waitForFunction(()=>document.getElementById('prompt-textarea').value.includes('【主对话参考资料】'));
   check('normal native conversation navigation needs no rebind',()=>{});
-  await relay({type:'PREFS',autoCopy:false,limit:6,receiverId:2});
+  const savedThree=await updatePrefs(1,{limit:3});
+  assert.equal(savedThree.ok,true);
   await select(source);
   result=await copy(source);
-  check('turning off automatic copy preserves ordinary clipboard behavior',()=>{assert.equal(result.text,'plain selection');assert.equal(result.prevented,false)});
+  check('ordinary copying stays native in a native split',()=>{assert.equal(result.text,'plain selection');assert.equal(result.prevented,false)});
   await target.locator('#prompt-textarea').fill('');await select(source);await source.locator('#copy').click();
   await target.waitForFunction(()=>document.getElementById('prompt-textarea').value.includes('【主对话参考资料】'));
-  check('explicit selection button works with automatic copy disabled',()=>{});
-  await relay({type:'PREFS',autoCopy:true,limit:6,receiverId:2});
+  check('explicit selection button works in a native split',()=>{});
+  const threeMessages=decodeTransfer({text:await target.locator('#prompt-textarea').inputValue()}).context;
+  check('the saved three-message scope reaches the receiving draft',()=>{
+   assert.equal(threeMessages.length,3);
+   assert.match(threeMessages[0].text,/message 1/);
+   assert.match(threeMessages[2].text,/message 3/);
+  });
+  await updatePrefs(1,{limit:6});
   await target.evaluate(()=>{document.activeElement.blur();const r=document.createRange();r.selectNodeContents(document.getElementById('m3'));const s=window.getSelection();s.removeAllRanges();s.addRange(r)});
   result=await copy(target);
   check('receiver page retains ordinary copying',()=>{assert.equal(result.text,'plain selection');assert.equal(result.prevented,false)});
   await target.evaluate(()=>{const textarea=document.getElementById('prompt-textarea');const editor=document.createElement('div');editor.id='prompt-textarea';editor.contentEditable='true';editor.innerHTML='<p><strong>已有的右侧问题</strong></p>';textarea.replaceWith(editor)});
-  await select(source);result=await copy(source);
+  await select(source);result=await ask(source);
   await target.waitForFunction(()=>document.getElementById('prompt-textarea').innerText.includes('【主对话参考资料】'));
   assert.equal(await target.locator('#prompt-textarea strong').last().textContent(),'已有的右侧问题');
   check('rich native editor retains the original formatted question',()=>{});
+  const inlinePaste = await target.evaluate(payload => {
+   const editor = document.getElementById('prompt-textarea');
+   editor.innerHTML = '<p><strong>保留原有格式</strong></p>';
+   const exec = document.execCommand.bind(document);
+   let pasteEvents = 0;
+   let inlineEdits = 0;
+   let legacy = 0;
+   document.execCommand = (command, ...args) => {
+    if (command === 'insertHTML') inlineEdits++;
+    if (command === 'insertText') legacy++;
+    return exec(command, ...args);
+   };
+   editor.addEventListener('paste', event => {
+    pasteEvents++;
+    event.preventDefault();
+   }, { once: true });
+   try {
+    SidechatDOM.pasteContext(payload);
+    const text = editor.innerText;
+    const draft = editor.querySelector('strong')?.textContent;
+    const duplicate = SidechatDOM.pasteContext(payload).alreadyPresent;
+    exec('undo');
+    return { pasteEvents, inlineEdits, legacy, text, draft, duplicate, afterUndo: editor.innerText };
+   } finally {
+    document.execCommand = exec;
+   }
+  }, '【主对话参考资料】\n' + '长上下文'.repeat(2000) + '\n  <literal> & 内容\n\n');
+  check('long context is inserted as one undoable edit without firing the native paste handler',()=>{
+   assert.equal(inlinePaste.pasteEvents,0);
+   assert.equal(inlinePaste.inlineEdits,1);
+   assert.equal(inlinePaste.legacy,0);
+   assert.match(inlinePaste.text,/\n {2}<literal> & 内容\n+保留原有格式/);
+   assert.equal(inlinePaste.draft,'保留原有格式');
+   assert.equal(inlinePaste.duplicate,true);
+   assert.equal(inlinePaste.afterUndo,'保留原有格式');
+  });
+  // Two editable Python blocks precede the current id-less chat composer.
+  const multiEditor=await target.evaluate(async payload=>{
+   const main=document.querySelector('main');
+   const previous=[...main.childNodes];
+   try {
+    main.innerHTML=`<article data-turn="assistant">
+     <div class="cm-editor"><div class="cm-content" role="textbox" contenteditable="true">print(1)</div></div>
+     <div class="cm-editor"><div class="cm-content" role="textbox" contenteditable="true">print(2)</div></div>
+     </article><textarea placeholder="Search"></textarea>
+     <form><div class="ProseMirror" contenteditable="true" role="textbox" style="white-space:pre-wrap"><p><br></p></div></form>`;
+    const code=main.querySelector('.cm-content'), composer=main.querySelector('.ProseMirror');
+    const attempt=()=>{try { SidechatDOM.pasteContext(payload); return true; } catch { return false; }};
+    const inserted=attempt();
+    await SidechatDOM.focusComposerEnd();
+    const first={inserted,focused:document.activeElement===composer,code:code.innerText,filled:composer.innerText.includes('【主对话参考资料】')};
+    composer.innerHTML='<p><br></p>';
+    code.innerText='【主对话参考资料】旧引用';
+    const retry=attempt() && composer.innerText.includes('【主对话参考资料】') && code.innerText==='【主对话参考资料】旧引用';
+    composer.innerHTML='<p><br></p>';
+    const other=composer.cloneNode(true);
+    composer.after(other);
+    const ambiguous=!SidechatDOM.editor() && !attempt();
+    other.hidden=true;
+    const unique=SidechatDOM.editor()===composer;
+    composer.blur();
+    composer.addEventListener('focus',()=>code.focus(),{once:true});
+    const redirected=!attempt() && code.innerText==='【主对话参考资料】旧引用' && !composer.innerText.trim();
+    main.querySelector('form').remove();
+    code.id='prompt-textarea';
+    const untouched=!SidechatDOM.editor() && !attempt() && !main.querySelector('textarea').value && code.innerText==='【主对话参考资料】旧引用';
+    return {first,retry,ambiguous,unique,redirected,untouched};
+   } finally {main.replaceChildren(...previous);}
+  },copied.text);
+  check('Python editors never receive context or focus before the chat composer',()=>assert.deepEqual(multiEditor.first,{inserted:true,focused:true,code:'print(1)',filled:true}));
+  check('an earlier marker inside code cannot block another transfer',()=>assert.ok(multiEditor.retry));
+  check('ambiguous composers stop insertion and hidden copies are ignored',()=>assert.ok(multiEditor.ambiguous && multiEditor.unique));
+  check('redirected focus cancels the edit before insertion',()=>assert.ok(multiEditor.redirected));
+  check('missing composer never falls back to a message editor or search field',()=>assert.ok(multiEditor.untouched));
   await target.evaluate(()=>{const stop=document.createElement('button');stop.dataset.testid='stop-button';document.body.append(stop)});
   result=await relay({type:'TRANSFER',sourceUrl:'https://chatgpt.com/c/main',text:copied.text},sourceInfo);
   check('generating receiver is left untouched',()=>{assert.equal(result.ok,false);assert.match(result.error,/正在生成/)});
@@ -117,14 +232,14 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
   check('native buttons do not reuse a stale text selection',()=>assert.equal(result.prevented,false));
   const fallback=await make(4,'https://chatgpt.com/c/fallback','<main><p id="m3">无法识别结构时的选中内容。</p></main>');
   await target.evaluate(()=>document.getElementById('prompt-textarea').innerHTML='<p><br></p>');
-  await select(fallback);result=await copy(fallback);
+  pair(4,2);await select(fallback);result=await ask(fallback);
   check('unknown DOM still copies selected text with honest coverage',()=>assert.match(result.text,/其他前文未能识别/));
   await target.waitForFunction(()=>document.getElementById('prompt-textarea').innerText.includes('无法识别结构'));
-  check('explicit receiver works despite unrelated ChatGPT tabs',()=>{});
+  check('native split works despite unrelated ChatGPT tabs',()=>{});
   const modernHTML='<main>'+Array.from({length:3},(_,i)=>`<div data-talvt-turn-state="complete"><div class="flex flex-col gap-3"><div class="block-BQZwFn"><h4 class="sr-only">你说：</h4><div class="group/user-message" data-chatgpt-search-unit-key="fallback-turn-${i}:0:user"><p>modern question ${i}</p><button>USER_CONTROL_MUST_BE_EXCLUDED</button></div></div><div><h4 class="sr-only" data-conversation-role="assistant">ChatGPT 说：</h4><div data-chatgpt-search-unit-key="fallback-turn-${i}:1:assistant"><p ${i===1?'id="m3"':''}>modern answer ${i}</p><span class="katex"><annotation encoding="application/x-tex">n^2</annotation><span aria-hidden="true">MATH_DUPLICATE</span></span></div></div></div><div class="turn-action-controls"><button>TURN_CONTROL_MUST_BE_EXCLUDED</button></div></div>`).join('')+'</main>';
   const modern=await make(5,'https://chatgpt.com/c/modern',modernHTML);
   await target.evaluate(()=>document.getElementById('prompt-textarea').innerHTML='<p><br></p>');
-  await select(modern);result=await copy(modern);
+  pair(5,2);await select(modern);result=await ask(modern);
   const payload=JSON.parse(result.text.match(/【主对话参考资料】\n([\s\S]*)\n\n我想问：/)[1]);
   check('real-page search-unit structure produces nonempty user and assistant context',()=>{assert.equal(payload.context.length,4);assert.deepEqual(payload.context.map(m=>m.role),['user','assistant','user','assistant']);assert.ok(!result.text.includes('modern answer 2'))});
   check('modern page extraction excludes controls and retains formula source',()=>{assert.ok(!result.text.includes('USER_CONTROL_MUST_BE_EXCLUDED'));assert.ok(!result.text.includes('TURN_CONTROL_MUST_BE_EXCLUDED'));assert.ok(!result.text.includes('MATH_DUPLICATE'));assert.ok(result.text.includes('n^2'))});
@@ -139,6 +254,42 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
   await select(native);await native.locator('[data-sidechat-native-action]').waitFor({state:'visible'});
   const nativeStyle=await native.evaluate(()=>{const a=document.querySelector('#native-ask'),b=document.querySelector('[data-sidechat-native-action]');return{sameParent:a.parentElement===b.parentElement,fontA:getComputedStyle(a).fontSize,fontB:getComputedStyle(b).fontSize,heightA:a.getBoundingClientRect().height,heightB:b.getBoundingClientRect().height,weight:getComputedStyle(b).fontWeight}});
   check('new action joins the real native menu at matching font and height',()=>{assert.equal(nativeStyle.sameParent,true);assert.equal(nativeStyle.fontA,nativeStyle.fontB);assert.equal(nativeStyle.heightA,nativeStyle.heightB);assert.equal(nativeStyle.weight,'400')});
+  const afterLayout = await native.evaluate(async () => {
+   window.dispatchEvent(new Event('resize'));
+   document.dispatchEvent(new Event('scroll'));
+   const toolbar = document.querySelector('#native-ask').parentElement;
+   toolbar.querySelector('[data-sidechat-native-action]').remove();
+   toolbar.append(document.createTextNode(""));
+   await new Promise(resolve => requestAnimationFrame(resolve));
+   return document.querySelectorAll('[data-sidechat-native-action]:not([hidden])').length;
+  });
+  check('active native selection survives resize, scroll and action removal',()=>assert.equal(afterLayout,1));
+  const rightMenuHTML=nativeHTML.replace('left:30px','right:8px')
+   .replace('向 ChatGPT 提问</button></div>','询问 ChatGPT</button><button id="native-comment">评论</button></div>');
+  const rightMenu=await make(69,'https://chatgpt.com/c/right-native-menu',rightMenuHTML);
+  await rightMenu.evaluate(()=>{
+   window.originalClicks=[];
+   for(const id of ['native-ask','native-comment']){
+    const button=document.getElementById(id);
+    button.addEventListener('mousedown',()=>window.getSelection().removeAllRanges());
+    button.addEventListener('click',()=>window.originalClicks.push(id));
+   }
+  });
+  for(const id of ['native-ask','native-comment']){
+   await select(rightMenu);
+   const button=rightMenu.locator('#'+id);
+   const before=await button.boundingBox();
+   await rightMenu.mouse.move(before.x+before.width/2,before.y+before.height/2);
+   await rightMenu.mouse.down();
+   const during=await button.boundingBox();
+   await rightMenu.mouse.up();
+   assert.equal(during.x,before.x);
+   await rightMenu.locator('[data-sidechat-native-action]').waitFor({state:'hidden'});
+  }
+  const windowClicks=await rightMenu.evaluate(()=>window.originalClicks);
+  check('right-aligned native Ask and Comment keep their click targets even if selection clears on press',()=>{
+   assert.deepEqual(windowClicks,['native-ask','native-comment']);
+  });
   assert.equal(await native.locator('#menu').isVisible(),false);
   await native.evaluate(()=>{
    const menu=document.getElementById('sidechat-bridge').shadowRoot.getElementById('menu');
@@ -171,7 +322,7 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
   await native.addScriptTag({path:path.join(root,'content.js')});
   assert.equal(await native.locator('#sidechat-bridge').count(),1);assert.equal(await native.locator('[data-sidechat-native-action]').count(),1);
   check('same-version reinjection does not duplicate the menu',()=>{});
-  await native.evaluate(()=>window.__extensionVersion='0.5.12');await native.addScriptTag({path:path.join(root,'content.js')});await select(native);
+  await native.evaluate(()=>window.__extensionVersion='next');await native.addScriptTag({path:path.join(root,'content.js')});await select(native);
   assert.equal(await native.locator('#sidechat-bridge').count(),1);assert.equal(await native.locator('[data-sidechat-native-action]').count(),1);
   assert.equal(await native.evaluate(()=>window.listeners.length),1);
   check('new-version injection disposes old listeners and UI',()=>{});
@@ -217,7 +368,8 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
   });
   await boxedFormula.locator('#formula-toolbar [data-sidechat-native-action]').waitFor({state:'visible'});
   check('empty boxed-formula selection joins the actual native Ask button',()=>{});
-  const formulaCopy=await copy(boxedFormula);
+  pair(31,2);
+  const formulaCopy=await ask(boxedFormula);
   check('empty formula layout range transfers complete TeX and its preceding context',()=>{
    const data=decodeTransfer(formulaCopy);
    assert.equal(data.selected_passage,'$\\boxed{J_1\\theta_1=J_2\\theta_2}$');
@@ -229,7 +381,7 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
   assert.equal(await boxedFormula.evaluate(()=>window.nativeQuoteClicks),1);
   assert.equal(await boxedFormula.locator('#sidechat-bridge button#ask').count(),0);
   const lateTarget=await make(8,'https://chatgpt.com/c/already-open',targetHTML,{bootstrap:false});
-  await relay({type:'PREFS',autoCopy:true,limit:6,receiverId:8});await select(source);await copy(source);
+  pair(1,8);await select(source);await ask(source);
   await lateTarget.waitForFunction(()=>document.getElementById('prompt-textarea').value.includes('【主对话参考资料】'));
   assert.equal(injections.get(8),1);assert.ok((await lateTarget.locator('#prompt-textarea').inputValue()).endsWith('这里为什么要补零？'));
   check('first transfer connects an already-open receiver without refreshing its draft',()=>{});
@@ -238,7 +390,7 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
   assert.equal(await bootTarget.locator('#prompt-textarea').inputValue(),'这里为什么要补零？');
   check('extension update connects existing pages without touching their drafts',()=>{});
   const longTarget=await make(10,'https://chatgpt.com/c/long-editor','<main><form><div id="scroll-wrapper" style="height:120px;overflow-y:auto"><div id="prompt-textarea" role="textbox" contenteditable="true" style="white-space:pre-wrap"></div></div><button data-testid="send-button" type="button">Send</button></form></main>');
-  await relay({type:'PREFS',autoCopy:true,limit:6,receiverId:10});
+  pair(1,10);
   const longPrompt=copied.text+'\n'+Array.from({length:100},(_,i)=>'reference line '+i).join('\n')+'\n我想问：\n';
   result=await relay({type:'TRANSFER',sourceUrl:'https://chatgpt.com/c/main',text:longPrompt},sourceInfo);
   assert.equal(result.ok,true);assert.equal(tabs.get(10).active,true);
@@ -258,17 +410,16 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
   assert.ok(await longTarget.evaluate(()=>{const w=document.getElementById('scroll-wrapper');return w.scrollHeight-w.clientHeight-w.scrollTop<2}));
   check('a delayed native layout reset is repaired after insertion',()=>{});
   assert.equal(await longTarget.evaluate(()=>window.nativeSends),0);
-  await relay({type:'PREFS',autoCopy:true,limit:6,receiverId:null});
   tabs.get(1).splitViewId=-1;tabs.get(2).splitViewId=-1;
   result=await relay({type:'TRANSFER',sourceUrl:'https://chatgpt.com/c/main',text:copied.text},sourceInfo);
   check('ambiguous targets are not guessed',()=>{assert.equal(result.ok,false);assert.match(result.error,/无法确定/)});
   result=await relay({type:'TRANSFER',sourceUrl:'https://chatgpt.com/c/old',text:copied.text},sourceInfo);
   check('source navigation invalidates stale transfer',()=>assert.equal(result.ok,false));
-  check('no tabs were ever created and no transcripts are stored',()=>{assert.equal(newTabs,0);assert.deepEqual(Object.keys(local),['prefs']);assert.deepEqual(Object.keys(session),[])});
+  check('no tabs were ever created and no transcripts are stored',()=>{assert.equal(newTabs,0);assert.deepEqual(Object.keys(local).sort(),['chatPrefs:main','prefs']);assert.deepEqual(Object.keys(session),['transferTimings'])});
   const solo=await make(11,'https://chatgpt.com/c/solo',sourceHTML,{windowId:2,title:'CS101 L8'});
   const soloInfo={tab:info(11)};
   result=await relay({type:'INFO'},soloInfo);
-  assert.equal(newTabs,0);assert.equal(result.role,'source');
+  assert.equal(newTabs,0);assert.equal(result.sidechat,null);
   result=await relay({type:'TRANSFER',sourceUrl:'https://chatgpt.com/c/solo',text:copied.text},soloInfo);
   assert.equal(result.ok,false);assert.equal(newTabs,0);
   check('a single chat never creates a tab from preferences or ordinary copying',()=>{});
@@ -276,26 +427,39 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
   result=await relay({type:'TRANSFER',sourceUrl:'https://chatgpt.com/c/solo',text:copied.text,createIfNeeded:true},soloInfo);
   assert.equal(result.ok,false);assert.match(result.error,/Chrome 155/);assert.equal(newTabs,0);chrome.tabs.createSplit=splitAPI;
   check('unsupported Chrome fails clearly without creating a stray tab',()=>{});
+  const unrelatedChat=await make(70,'https://chatgpt.com/c/unrelated',targetHTML,{windowId:2,index:0});
+  assert.equal((await relay({type:'INFO'},soloInfo)).sidechat,null);
   allowCreate=true;
   const transfers=await Promise.all([0,1].map(()=>relay({type:'TRANSFER',sourceUrl:'https://chatgpt.com/c/solo',text:copied.text,createIfNeeded:true},soloInfo)));
   assert.ok(transfers.every(item=>item.ok),JSON.stringify(transfers));assert.equal(newTabs,1);
   assert.equal(creates[0].splitWithTabId,11);assert.equal(creates[0].windowId,2);assert.equal(creates[0].url,'https://chatgpt.com/');assert.equal(creates[0].active,true);
   check('concurrent first actions create one native split in the source window',()=>{});
+  check('explicit action never treats another standalone tab as a receiver',()=>{
+   assert.equal(creates[0].splitWithTabId,11);
+  });
+  assert.equal(await unrelatedChat.locator('#prompt-textarea').inputValue(),'这里为什么要补零？');
+  tabs.delete(70);await unrelatedChat.close();
   const autoTarget=pages.get(101);
   await autoTarget.waitForFunction(()=>document.title==='CS101 L8_sidechat');
   assert.ok((await autoTarget.locator('#prompt-textarea').inputValue()).includes('【主对话参考资料】'));
   assert.equal(await autoTarget.evaluate(()=>window.nativeSends),0);
   assert.equal(await solo.locator('#prompt-textarea').inputValue(),'左侧原草稿');
   check('new sidechat is named and filled without sending or changing the source draft',()=>{});
-  assert.equal((await relay({type:'INFO'},{tab:info(101)})).role,'receiver');
+  assert.equal((await relay({type:'INFO'},{tab:info(101)})).sidechat.title,'CS101 L8_sidechat');
   result=await relay({type:'TRANSFER',sourceUrl:'https://chatgpt.com/c/solo',text:copied.text,createIfNeeded:true},soloInfo);
   assert.equal(result.alreadyPresent,true);assert.equal(newTabs,1);
   check('subsequent actions reuse the same sidechat rather than opening duplicates',()=>{});
   await make(14,'https://chatgpt.com/c/manual-override',targetHTML,{windowId:2});
-  await relay({type:'PREFS',autoCopy:true,limit:6,receiverId:14});
-  assert.equal((await relay({type:'INFO'},soloInfo)).target.id,14);
-  await relay({type:'PREFS',autoCopy:true,limit:6,receiverId:null});
-  check('an explicit receiver selection overrides the automatically created pair',()=>{});
+  session.receiverId=14;
+  assert.equal((await settings(11)).receiverId,undefined);
+  result=await relay({type:'TRANSFER',sourceUrl:solo.url(),text:copied.text,createIfNeeded:true},soloInfo);
+  assert.equal(result.alreadyPresent,true);
+  assert.equal(await pages.get(14).locator('textarea').inputValue(),'这里为什么要补零？');
+  check('legacy manual receiver cannot override the current split',()=>{});
+  tabs.get(11).splitViewId=-1;tabs.get(101).splitViewId=-1;
+  result=await relay({type:'TRANSFER',sourceUrl:solo.url(),text:copied.text},soloInfo);
+  assert.equal(result.ok,false);
+  check('detached split no longer routes to the old target',()=>{});
   tabs.delete(14);await pages.get(14).close();tabs.delete(101);await removed(101);await autoTarget.close();tabs.get(11).splitViewId=-1;
   result=await relay({type:'TRANSFER',sourceUrl:'https://chatgpt.com/c/solo',text:copied.text,createIfNeeded:true},soloInfo);
   assert.equal(result.ok,true);assert.equal(newTabs,2);assert.equal(session['sidechatName:101'],undefined);
@@ -334,8 +498,8 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
   await pages.get(104).waitForFunction(()=>document.getElementById('prompt-textarea')?.value?.includes('【主对话参考资料】'));
   assert.equal(await clickSolo.locator('#toast').isVisible(),false);assert.equal(await pages.get(104).locator('#toast').isVisible(),false);
   assert.equal(newTabs,4);assert.equal(creates[3].splitWithTabId,13);
-  check('the real selection action carries explicit creation intent through the copy event',()=>{});
-  assert.deepEqual(Object.keys(local),['prefs']);assert.ok(!JSON.stringify(session).includes('【主对话参考资料】'));
+  check('clicking the selection action creates the missing split directly',()=>{});
+  assert.deepEqual(Object.keys(local).sort(),['chatPrefs:main','prefs']);assert.ok(!JSON.stringify(session).includes('【主对话参考资料】'));
   check('only pairing and title metadata are retained, never the copied transcript',()=>{});
   const promo=await make(15,'https://chatgpt.com/c/promo','<header><div id="offer"><a href="/upgrade">升级订阅</a><button id="offer-close" aria-label="关闭升级提醒">×</button></div><button id="share" aria-label="分享">Share</button></header><main><article data-turn="assistant"><p>升级订阅</p><button aria-label="关闭">×</button></article><div role="dialog"><a>升级订阅</a><button aria-label="关闭">×</button></div></main>');
   await promo.evaluate(()=>{window.promoClicks=0;document.querySelectorAll('button,a').forEach(node=>node.addEventListener('click',()=>window.promoClicks++))});
@@ -374,9 +538,8 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
   // must work from either pane while ordinary receiver copying stays native.
   const splitA=await make(51,'https://chatgpt.com/c/manual-a',sourceHTML,{windowId:51,splitViewId:51,index:1});
   const splitB=await make(52,'https://chatgpt.com/c/manual-b',sourceHTML,{windowId:51,splitViewId:51,index:0});
-  await relay({type:'PREFS',autoCopy:false,limit:6,receiverId:null});
   await select(splitA);
-  assert.equal((await relay({type:'INFO'},{tab:info(51)})).role,'receiver');
+  assert.equal((await settings(51)).enabled,true);
   assert.ok(await splitA.locator('#copy').isVisible());
   await splitA.evaluate(()=>document.getElementById('prompt-textarea').value='existing source draft');
   await splitB.evaluate(()=>document.getElementById('prompt-textarea').value='other pane question');
@@ -391,6 +554,21 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
   check('manual split action works from the receiver side despite reversed tab order and stalled clipboard',()=>assert.ok(Date.now()-relayStart<1200));
   assert.equal(await splitA.locator('#prompt-textarea').inputValue(),'existing source draft');
   assert.equal(await splitB.evaluate(()=>window.nativeSends),0);
+  await splitB.locator('#prompt-textarea').fill('fresh question');
+  await splitA.evaluate(()=>{
+   const toolbar=document.createElement('div');
+   toolbar.id='selection-toolbar';
+   toolbar.style.cssText='position:fixed;top:10px;left:10px';
+   toolbar.innerHTML='<button>询问 ChatGPT</button><button>评论</button>';
+   toolbar.hidden=true;
+   document.body.append(toolbar);
+   document.addEventListener('selectionchange',()=>{toolbar.hidden=window.getSelection().isCollapsed});
+  });
+  await select(splitA);
+  await splitA.locator('[data-sidechat-native-action]').click();
+  await splitA.locator('#selection-toolbar').waitFor({state:'hidden'});
+  await splitB.waitForFunction(()=>document.getElementById('prompt-textarea').value.includes('【主对话参考资料】'));
+  check('explicit sidechat clears the source selection and dismisses the native toolbar after capturing the quote', ()=>{});
   const changedToolbar=await make(53,'https://chatgpt.com/c/new-toolbar',modernHTML+'<div id="current-toolbar"><button>向 ChatGPT 提问</button></div>',{windowId:53});
   await select(changedToolbar);
   check('native toolbar without presentation role receives the sidechat action',()=>{});
@@ -413,6 +591,178 @@ const targetHTML='<html><meta charset="utf-8"><title>右侧原生 ChatGPT</title
   await returned.waitForFunction(()=>window.listeners.length===1);
   check('returning to an already-open tab reconnects updated scripts without changing drafts',()=>{});
   assert.equal(await returned.locator('#prompt-textarea').inputValue(),'这里为什么要补零？');
+  // Same selection toolbar as Work, including the trailing last:hidden divider.
+  const divider = '<div aria-hidden="true" class="divider"></div>';
+  const sideButton = '<button id="official" data-selection-shortcut="2" aria-keyshortcuts="Meta+2">在侧边聊天中提问</button>';
+  const work = await make(60,'https://chatgpt.com/c/work',sourceHTML+
+   '<style>#bar{display:flex}.divider{width:1px}.divider:last-child{display:none}</style>'+
+   '<aside><button id="summary">侧边聊天</button></aside>'+
+   '<div role="presentation" id="bar"><button data-selection-shortcut="1">询问 ChatGPT</button>'+
+   divider+sideButton+divider+'</div>',{windowId:60,splitViewId:60});
+  const peer=await make(61,'https://chatgpt.com/c/peer',targetHTML,{windowId:60,splitViewId:60});
+  const buttons=()=>work.locator('#bar button:visible').allTextContents();
+  const setMode=async mode=>assert.equal((await updatePrefs(60,mode==='native'?{enabled:false}:{enabled:true,limit:3,mode})).ok,true);
+  await work.evaluate(()=>{
+   window.official=document.getElementById('official');
+   window.clicks=0;
+   window.official.onclick=()=>window.clicks++;
+  });
+  await select(work);
+  const bothLabels=['询问 ChatGPT','在侧边聊天中提问','Sidechat'];
+  assert.deepEqual(await buttons(),bothLabels);
+  assert.equal(await work.locator('.divider:visible').count(),2);
+  await work.locator('#official').click();
+  assert.equal(await work.evaluate(()=>window.clicks),1);
+  assert.equal(await peer.locator('textarea').inputValue(),'这里为什么要补零？');
+  check('default coexistence leaves the original Work handler and draft intact',()=>{});
+  await select(work);
+  await setMode('replace');
+  assert.equal((await settings(60)).mode,'replace');
+  await work.locator('#official').waitFor({state:'hidden',timeout:2000});
+  assert.deepEqual(await buttons(),['询问 ChatGPT','Sidechat']);
+  assert.equal(await work.locator('.divider:visible').count(),1);
+  assert.ok(await work.locator('#summary').isVisible());
+  assert.equal(await work.locator('[data-sidechat-native-action]').getAttribute('data-selection-shortcut'),null);
+  check('replacement uses the official slot without changing Ask, native shortcut markers or summary card',()=>{});
+  await setMode('native');
+  assert.equal(await promo.locator('#flat-upgrade').isVisible(),false);
+  assert.equal((await settings(61)).enabled,true);
+  assert.equal((await settings(61)).limit,6);
+  check('disabling one conversation leaves other chats and their promotion handling alone',()=>{});
+  await updatePrefs(15,{enabled:false});
+  assert.equal(await promo.locator('#flat-upgrade').isVisible(),true);
+  assert.equal(await promo.locator('#sidechat-promotion-style').count(),0);
+  assert.deepEqual(await buttons(),bothLabels.slice(0,2));
+  assert.equal(await work.locator('#sidechat-bridge,[data-sidechat-replaced],#sidechat-replacement-style').count(),0);
+  assert.equal(await work.evaluate(()=>window.official===document.querySelector('#official')),true);
+  assert.equal((await copy(work)).prevented,false);
+  assert.equal((await relay({type:'TRANSFER',text:'test',sourceUrl:work.url(),createIfNeeded:true},{tab:info(60)})).ok,false);
+  await updatePrefs(61,{enabled:false});
+  assert.equal((await send(61,{type:'PASTE_CONTEXT',expectedUrl:peer.url(),text:'test'})).ok,false);
+  assert.equal(await peer.locator('textarea').inputValue(),'这里为什么要补零？');
+  check('master switch removes all extension UI and blocks copy, relay and incoming draft writes',()=>{});
+  const paused=await make(62,'https://chatgpt.com/g/custom/c/work?ref=other',sourceHTML,{windowId:62});
+  await paused.evaluate(()=>window.getSelection().selectAllChildren(document.querySelector('#m3')));
+  await paused.waitForTimeout(180);
+  assert.equal(await paused.locator('#sidechat-bridge').count(),0);
+  assert.equal((await copy(paused)).prevented,false);
+  assert.equal((await updatePrefs(60,{mode:'other',limit:3})).ok,false);
+  assert.equal((await settings(60)).mode,'replace');
+  check('paused startup suppresses fallback and invalid modes cannot overwrite preferences',()=>{});
+  await updatePrefs(15,{enabled:true});
+  await setMode('both');
+  const blocked=await relay({type:'TRANSFER',sourceUrl:work.url(),text:copied.text,createIfNeeded:true},{tab:info(60)});
+  assert.equal(blocked.ok,false);
+  assert.equal(await peer.locator('textarea').inputValue(),'这里为什么要补零？');
+  check('disabled peer cannot be filled from an enabled conversation',()=>{});
+  await updatePrefs(61,{enabled:true});
+  await promo.locator('#flat-upgrade').waitFor({state:'hidden',timeout:2000});
+  check('master switch also restores and reactivates promotion handling',()=>{});
+  assert.deepEqual(await buttons(),bothLabels);
+  await paused.locator('#copy').waitFor({state:'visible',timeout:2000});
+  await setMode('replace');
+  await work.evaluate(()=>{window.official.textContent='评论'});
+  assert.deepEqual(await buttons(),['询问 ChatGPT','评论','Sidechat']);
+  await work.evaluate(()=>{window.official.remove();document.querySelector('#bar .divider').remove()});
+  assert.deepEqual(await buttons(),['询问 ChatGPT','Sidechat']);
+  await work.evaluate(html=>document.querySelector('#bar').insertAdjacentHTML('beforeend',html),sideButton+divider);
+  assert.deepEqual(await buttons(),['询问 ChatGPT','Sidechat']);
+  assert.equal(await work.locator('#bar [data-sidechat-native-action]').count(),1);
+  check('live Work and Instant transitions restore recycled Comment and handle late official actions',()=>{});
+  await work.locator('[data-sidechat-native-action]').click();
+  await peer.waitForFunction(()=>document.querySelector('textarea').value.includes('【主对话参考资料】'),null,{timeout:3000});
+  assert.equal(await peer.evaluate(()=>window.nativeSends),0);
+  assert.equal(await work.evaluate(()=>window.getSelection().isCollapsed),true);
+  assert.equal(await work.locator('[data-sidechat-replaced]').count(),0);
+  check('replacement transfers to the existing split without sending and cleans up the selection',()=>{});
+  activeId=60;
+  tabs.get(60).title='测试对话 - ChatGPT';
+  const popup=await browser.newPage({viewport:{width:368,height:600}});
+  await popup.exposeFunction('popupRelay',message=>relay(message));
+  await popup.addInitScript(()=>{window.chrome={runtime:{getManifest:()=>({version:'0.7.2'}),sendMessage:window.popupRelay}}});
+  await popup.goto(require('node:url').pathToFileURL(path.join(root,'popup.html')).href);
+  await popup.locator('#controls:not([disabled])').waitFor({timeout:3000});
+  assert.equal(await popup.locator('[name=mode]:checked').inputValue(),'replace');
+  assert.equal(await popup.locator('[name=scope]:checked').inputValue(),'3');
+  assert.equal(await popup.locator('#receiver,#save,#auto,.hint,[name=mode][value=native]').count(),0);
+  assert.equal(await popup.locator('#conversation').textContent(),'测试对话');
+  if(process.env.POPUP_PREVIEW)await popup.locator('body').screenshot({path:process.env.POPUP_PREVIEW});
+  const settled=()=>popup.waitForFunction(()=>document.querySelector('#settings').getAttribute('aria-busy')==='false',null,{timeout:5000});
+  const fits=()=>popup.evaluate(()=>document.body.scrollWidth<=368 && document.body.offsetHeight<=600);
+  assert.ok(await fits());
+  await popup.locator('.switch-row').click();await settled();
+  assert.equal(await popup.locator('#controls').isVisible(),false);
+  assert.equal((await relay({type:'INFO'})).config.enabled,false);
+  assert.equal(await work.locator('#sidechat-bridge').count(),0);
+  await popup.reload();await popup.locator('#enabled:enabled').waitFor({state:'attached'});
+  assert.equal(await popup.locator('#enabled').isChecked(),false);
+  await popup.locator('.switch-row').click();await settled();
+  assert.ok(await fits());
+  assert.equal(await popup.locator('[name=mode]:checked').inputValue(),'replace');
+  assert.equal(await popup.locator('[name=scope]:checked').inputValue(),'3');
+  check('popup master switch persists off, restores options, fits bounds and needs no save button',()=>{});
+  await popup.evaluate(()=>{
+   document.querySelector('[name=mode][value=both]').click();
+   document.querySelector('[name=scope][value="6"]').click();
+   document.querySelector('[name=scope][value="20"]').click();
+  });
+  await settled();await popup.reload();
+  await popup.locator('#controls:not([disabled])').waitFor({timeout:3000});
+  assert.equal(await popup.locator('[name=mode]:checked').inputValue(),'both');
+  assert.equal(await popup.locator('[name=scope]:checked').inputValue(),'20');
+  check('rapid mode and scope edits persist together across reopening',()=>{});
+  await work.evaluate(()=>history.pushState({},'','/c/other'));
+  await popup.getByText('仅扩展',{exact:true}).click();
+  await popup.locator('#status[data-error]').waitFor({timeout:3000});
+  assert.equal(await popup.locator('[name=mode]:checked').inputValue(),'both');
+  assert.equal((await settings(60)).limit,6);
+  check('stale popup cannot edit the newly selected conversation',()=>{});
+  await work.evaluate(()=>history.back());
+  await work.waitForURL('**/c/work');
+  await popup.reload();await popup.locator('#controls:not([disabled])').waitFor({timeout:3000});
+  await popup.getByText('仅扩展',{exact:true}).click();
+  await popup.close();
+  assert.equal((await relay({type:'INFO'})).config.mode,'replace');
+  check('closing popup immediately after a change keeps the edit',()=>{});
+  assert.deepEqual({...await settings(62)},{enabled:true,mode:'replace',limit:20});
+  assert.deepEqual({...await settings(61)},{enabled:true,mode:'both',limit:6});
+  await updatePrefs(60,{enabled:false});
+  await paused.locator('#sidechat-bridge').waitFor({state:'detached',timeout:2000});
+  await paused.evaluate(()=>history.pushState({},'','/c/independent'));
+  await paused.locator('#sidechat-bridge').waitFor({state:'attached',timeout:2000});
+  assert.equal((await settings(62)).limit,6);
+  await updatePrefs(62,{limit:0});
+  await paused.evaluate(()=>history.back());
+  await paused.locator('#sidechat-bridge').waitFor({state:'detached',timeout:2000});
+  assert.equal((await settings(62)).limit,20);
+  check('same ID syncs across windows and SPA back restores disabled mode and scope',()=>{});
+  const reopened=await make(63,'https://chatgpt.com/c/independent/?ref=test#scroll',sourceHTML,{title:'renamed'});
+  assert.equal((await settings(63)).limit,0);
+  assert.deepEqual(Object.keys(local['chatPrefs:independent']).sort(),['enabled','limit','mode']);
+  check('conversation reopens by ID regardless of tab, title, query and hash',()=>{});
+  const blank=await make(64,'https://chatgpt.com/',sourceHTML);
+  const blankOther=await make(65,'https://chatgpt.com/',sourceHTML);
+  await updatePrefs(64,{limit:3,mode:'replace',enabled:false});
+  assert.equal((await settings(65)).limit,6);
+  await blank.locator('[data-testid="send-button"]').click();
+  await blank.evaluate(()=>history.pushState({},'','/c/newly-created'));
+  await blank.waitForFunction(()=>window.listeners.length===1);
+  await blankOther.evaluate(()=>history.pushState({},'','/c/newly-created'));
+  await blankOther.locator('#sidechat-bridge').waitFor({state:'detached',timeout:2500});
+  assert.deepEqual({...await settings(65)},{enabled:false,mode:'replace',limit:3});
+  check('new chat preferences stay tab-local until first send assigns the permanent ID',()=>{});
+  const fresh=await make(66,'https://chatgpt.com/',sourceHTML);
+  await updatePrefs(66,{enabled:false,limit:0});
+  await fresh.evaluate(()=>history.pushState({},'','/c/opened-history'));
+  await fresh.locator('#sidechat-bridge').waitFor({state:'attached',timeout:2500});
+  assert.equal((await settings(66)).limit,6);
+  assert.ok(!local['chatPrefs:opened-history']);
+  check('selecting a history item never inherits the unsent tab settings',()=>{});
+  activeId=-1;
+  assert.equal((await relay({type:'INFO'})).config,null);
+  assert.equal((await relay({type:'PREFS',enabled:false})).ok,false);
+  assert.deepEqual(local.prefs,{autoCopy:true});
+  check('outside ChatGPT no conversation or global settings can be edited',()=>{});
   console.log('Performance (synthetic):',JSON.stringify({contextMs:snapshotStats.ms,stalledFrameFocusMs:focusMs}));
   console.log(`Completed ${passed} checks.`);
  }finally{await browser.close()}
