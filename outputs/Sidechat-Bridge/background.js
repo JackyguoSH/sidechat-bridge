@@ -3,28 +3,20 @@ const key = url => { const u = new URL(url); return u.origin + u.pathname.replac
 const scriptFiles = ['bridge-core.js', 'dom-adapter.js', 'content.js'];
 const connecting = new Map();
 const creating = new Map();
-const pairKey = sourceId => 'sidechatPair:' + sourceId;
 const nameKey = targetId => 'sidechatName:' + targetId;
-async function savedPair(source) {
-  const name = pairKey(source.id);
-  const pair = (await chrome.storage.session.get(name))[name];
-  if (!pair || pair.sourceUrl !== key(source.url)) return null;
-  const tab = await chrome.tabs.get(pair.targetId).catch(() => null);
-  return tab && isChat(tab.url) && tab.windowId === source.windowId ? tab : null;
-}
 async function createSidechat(source) {
   const identity = source.id + ':' + key(source.url);
   if (creating.has(identity)) return creating.get(identity);
   const promise = (async () => {
-    const existing = await savedPair(source);
+    const current = await chrome.tabs.get(source.id);
+    if (key(current.url) !== key(source.url)) throw new Error('主对话已切换，请重新选择文字。');
+    const existing = await resolve(current);
     if (existing) return existing;
     if (typeof chrome.tabs.createSplit !== 'function') throw new Error('自动原生分屏需要 Chrome 155 或更高版本。内容已在剪贴板，可手动分屏后继续。');
-    if (Number.isInteger(source.splitViewId) && source.splitViewId >= 0) throw new Error('当前页已有分屏，请先在扩展设置中选择对应的 ChatGPT 接收页。');
     const title = (source.title || '当前对话').replace(/\s*[-–—|]\s*ChatGPT$/i, '').trim().slice(0, 180) + '_sidechat';
     const target = await chrome.tabs.create({ windowId: source.windowId, splitWithTabId: source.id, url: 'https://chatgpt.com/', active: true, pinned: !!source.pinned });
     // Only metadata is stored. Drafts and conversation text stay in the native pages.
     await chrome.storage.session.set({
-      [pairKey(source.id)]: { sourceUrl: key(source.url), targetId: target.id },
       [nameKey(target.id)]: { title, initialUrl: 'https://chatgpt.com', conversationUrl: null, renamed: false }
     });
     return target;
@@ -32,9 +24,10 @@ async function createSidechat(source) {
   creating.set(identity, promise);
   try { return await promise; } finally { creating.delete(identity); }
 }
-async function waitForComposer(tabId) {
+async function waitForComposer(tabId, source) {
   const until = Date.now() + 25000;
   while (Date.now() < until) {
+    await requireEnabled(source);
     const tab = await chrome.tabs.get(tabId);
     if ((!isChat(tab.url) && !isChat(tab.pendingUrl)) || tab.windowId === undefined) throw new Error('侧聊页面已关闭或离开 ChatGPT。');
     try {
@@ -66,47 +59,117 @@ async function connectOpenPages() {
   const tabs = await chrome.tabs.query({ currentWindow: true, url: 'https://chatgpt.com/*' });
   await Promise.allSettled(tabs.filter(tab => !tab.discarded && tab.status !== 'loading').map(tab => connectPage(tab.id)));
 }
-async function prefs() {
-  const [local, session] = await Promise.all([chrome.storage.local.get('prefs'), chrome.storage.session.get('receiverId')]);
-  return { autoCopy: true, limit: 6, ...local.prefs, receiverId: session.receiverId || null };
+const draftKey = id => 'draftPrefs:' + id;
+function conversationKey(url) {
+  if (!isChat(url)) return null;
+  const id = new URL(url).pathname.match(/\/c\/([^/]+)\/?$/)?.[1];
+  return id ? 'chatPrefs:' + id : null;
 }
-async function resolve(source, config, explicit = false) {
-  // An explicit selection action is directional: use the other native split
-  // pane regardless of tab order or which pane was previously the receiver.
-  if (explicit && !config.receiverId && Number.isInteger(source.splitViewId) && source.splitViewId >= 0) {
+function scopeFor(tab) {
+  return conversationKey(tab.url) || draftKey(tab.id);
+}
+function normalize(value = {}) {
+  return {
+    enabled: value.enabled ?? (value.mode !== 'native'),
+    mode: value.mode === 'replace' ? 'replace' : 'both',
+    limit: value.limit ?? 6
+  };
+}
+async function prefs(tab) {
+  const chat = conversationKey(tab.url);
+  const name = chat || draftKey(tab.id);
+  const area = chat ? chrome.storage.local : chrome.storage.session;
+  const entry = (await area.get(name))[name];
+  if (entry && (chat || entry.url === key(tab.url))) return normalize(entry);
+  // Read pre-upgrade preferences only as a fixed starting point.
+  return normalize((await chrome.storage.local.get('prefs')).prefs);
+}
+async function requireEnabled(tab) {
+  if (!(await prefs(tab)).enabled) throw new Error('此对话已关闭 Sidechat。');
+}
+async function resolve(source) {
+  if (Number.isInteger(source.splitViewId) && source.splitViewId >= 0) {
     const peers = (await chrome.tabs.query({ windowId: source.windowId, url: 'https://chatgpt.com/*' }))
       .filter(tab => tab.id !== source.id && tab.splitViewId === source.splitViewId);
-    if (peers.length === 1) return { role: 'source', target: peers[0], reason: '使用当前分屏的另一侧。' };
+    if (peers.length !== 1) throw new Error('请在分屏的另一侧打开 ChatGPT。');
+    return peers[0];
   }
-  if (source.id === config.receiverId) return { role: 'receiver', target: null, reason: '当前页是右侧接收页，复制保持原样。' };
-  const metadata = (await chrome.storage.session.get(nameKey(source.id)))[nameKey(source.id)];
-  if (metadata) return { role: 'receiver', target: null, reason: '当前页是扩展创建的侧聊，复制保持原样。' };
-  const pair = await savedPair(source);
-  const tabs = await chrome.tabs.query({ windowId: source.windowId, url: 'https://chatgpt.com/*' });
-  if (config.receiverId) {
-    const target = tabs.find(tab => tab.id === config.receiverId);
-    if (!target && pair) return { role: 'source', target: pair, reason: '复用当前主对话的侧聊。' };
-    if (!target) return { role: 'source', target: null, reason: '指定的接收页已关闭或不在当前窗口，请点击扩展图标重新选择。' };
-    return { role: 'source', target, reason: '使用你指定的接收标签页。' };
-  }
-  if (pair) return { role: 'source', target: pair, reason: '复用当前主对话的侧聊。' };
-  const peers = Number.isInteger(source.splitViewId) && source.splitViewId >= 0 ? tabs.filter(tab => tab.splitViewId === source.splitViewId) : [];
-  const candidates = peers.length === 2 ? peers : tabs.length === 2 ? tabs : [];
-  if (candidates.length !== 2) return { role: 'source', target: null, reason: '无法确定右侧页面。内容仍可复制，请点击扩展图标指定接收页。' };
-  const ordered = candidates.slice().sort((a, b) => a.index - b.index);
-  if (source.id !== ordered[0].id) return { role: 'receiver', target: null, reason: '自动模式把标签顺序靠后的页面视为接收页；可在扩展设置中改选。' };
-  return { role: 'source', target: ordered[1], reason: peers.length === 2 ? '已识别当前分屏的接收页。' : '当前窗口只有两个 ChatGPT 标签页，使用标签顺序靠后的页面接收。' };
+  return null;
 }
-async function handle(message, sender) {
+const timingKey = 'transferTimings';
+let timingWrites = Promise.resolve();
+function recordTiming(timing) {
+  timingWrites = timingWrites.then(async () => {
+    const { [timingKey]: recent = [] } = await chrome.storage.session.get(timingKey);
+    await chrome.storage.session.set({ [timingKey]: [timing, ...recent].slice(0, 12) });
+  }).catch(() => {});
+  return timingWrites;
+}
+// Serialize partial edits here so closing a popup cannot discard its queued changes.
+let preferenceWrites = Promise.resolve();
+function enqueueEdit(edit) {
+  const write = preferenceWrites.then(edit);
+  preferenceWrites = write.catch(() => {});
+  return write;
+}
+async function savePrefs(message) {
+  const tab = await chrome.tabs.get(message.tabId);
+  if (!isChat(tab.url) || key(tab.url) !== message.pageUrl) throw new Error('对话已切换，请重新打开设置。');
+  const previous = await prefs(tab);
+  const { enabled = previous.enabled, mode = previous.mode, limit = previous.limit } = message;
+  if (typeof enabled !== 'boolean' || !['both', 'replace'].includes(mode) ||
+      ![0, 3, 6, 20].includes(limit)) throw new Error('无效设置。');
+  const config = { enabled, mode, limit };
+  const chat = conversationKey(tab.url);
+  if (chat) await chrome.storage.local.set({ [chat]: config });
+  else await chrome.storage.session.set({ [draftKey(tab.id)]: { ...config, url: key(tab.url) } });
+  return scopeFor(tab);
+}
+async function leaveDraft(tab, transition) {
+  const name = draftKey(tab.id);
+  const draft = (await chrome.storage.session.get(name))[name];
+  if (!draft || draft.url !== transition.from) return;
+  const chat = conversationKey(tab.url);
+  if (chat && transition.sent && !(await chrome.storage.local.get(chat))[chat]) {
+    await chrome.storage.local.set({ [chat]: normalize(draft) });
+  }
+  await chrome.storage.session.remove(name);
+}
+async function notifyConversation(scope) {
+  const tabs = await chrome.tabs.query({ url: 'https://chatgpt.com/*' });
+  await Promise.allSettled(tabs.filter(tab => scopeFor(tab) === scope)
+    .map(tab => chrome.tabs.sendMessage(tab.id, { type: 'PREFS_CHANGED' })));
+}
+async function handle(message, sender, mark = () => {}) {
+  if (message.type === 'TRANSFER_TIMINGS' && !sender.tab) {
+    await timingWrites;
+    const { [timingKey]: timings = [] } = await chrome.storage.session.get(timingKey);
+    return { timings };
+  }
   if (message.type === 'INFO') {
-    const config = await prefs();
-    if (sender.tab) return { config, sidechat: (await chrome.storage.session.get(nameKey(sender.tab.id)))[nameKey(sender.tab.id)] || null, ...await resolve(await chrome.tabs.get(sender.tab.id), config) };
-    const tabs = await chrome.tabs.query({ currentWindow: true, url: 'https://chatgpt.com/*' });
-    return { config, tabs };
+    if (!sender.tab) {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!isChat(tab?.url)) return { config: null };
+      await preferenceWrites;
+      const title = tab.title?.replace(/\s*[-–—|]\s*ChatGPT$/i, '').trim();
+      return { config: await prefs(tab), tabId: tab.id, pageUrl: key(tab.url),
+        title: conversationKey(tab.url) ? title || '当前对话' : '新对话' };
+    }
+    // The content script knows the new URL immediately after a SPA navigation.
+    const tab = { ...sender.tab, url: message.pageUrl || sender.tab.url };
+    if (!isChat(tab.url)) throw new Error('对话无效。');
+    if (message.transition && !conversationKey(message.transition.from)) {
+      await enqueueEdit(() => leaveDraft(tab, message.transition));
+    }
+    await preferenceWrites;
+    const config = await prefs(tab);
+    const sidechat = config.enabled && (await chrome.storage.session.get(nameKey(tab.id)))[nameKey(tab.id)];
+    return { config, sidechat: sidechat || null };
   }
   if (message.type === 'SIDECHAT_BOUND' || message.type === 'SIDECHAT_RENAMED') {
     if (!sender.tab || !isChat(sender.tab.url)) throw new Error('侧聊页面无效。');
     const tab = await chrome.tabs.get(sender.tab.id), name = nameKey(tab.id);
+    await requireEnabled(tab);
     const metadata = (await chrome.storage.session.get(name))[name];
     if (!metadata || !/\/c\/[^/]+$/.test(new URL(tab.url).pathname) || key(tab.url) !== message.url) throw new Error('侧聊会话已变化。');
     if (metadata.conversationUrl && metadata.conversationUrl !== message.url) throw new Error('不会更改其他会话的名称。');
@@ -117,16 +180,8 @@ async function handle(message, sender) {
   }
   if (message.type === 'PREFS') {
     if (sender.tab) throw new Error('请通过扩展设置调整。');
-    if (![0, 6, 20].includes(message.limit) || typeof message.autoCopy !== 'boolean') throw new Error('无效设置。');
-    if (message.receiverId) {
-      const tab = await chrome.tabs.get(Number(message.receiverId));
-      if (!isChat(tab.url)) throw new Error('接收页必须是 ChatGPT。');
-    }
-    await chrome.storage.local.set({ prefs: { autoCopy: message.autoCopy, limit: message.limit } });
-    if (message.receiverId) await chrome.storage.session.set({ receiverId: Number(message.receiverId) });
-    else await chrome.storage.session.remove('receiverId');
-    const tabs = await chrome.tabs.query({ url: 'https://chatgpt.com/*' });
-    await Promise.allSettled(tabs.map(tab => chrome.tabs.sendMessage(tab.id, { type: 'PREFS_CHANGED' })));
+    const scope = await enqueueEdit(() => savePrefs(message));
+    await notifyConversation(scope);
     return {};
   }
   if (message.type === 'TRANSFER') {
@@ -134,22 +189,43 @@ async function handle(message, sender) {
     const source = await chrome.tabs.get(sender.tab.id);
     if (key(source.url) !== message.sourceUrl) throw new Error('主对话刚刚切换，请重新选择文字。');
     if (typeof message.text !== 'string' || !message.text.trim() || message.text.length > 60000) throw new Error('复制内容为空或过长。');
-    const resolved = await resolve(source, await prefs(), message.createIfNeeded === true);
-    let receiver = resolved.target;
-    if (!receiver && resolved.role !== 'receiver' && message.createIfNeeded === true) receiver = await createSidechat(source);
-    if (!receiver) throw new Error(resolved.reason + ' 点击“在侧边聊天中提问”可自动创建侧聊。');
+    await preferenceWrites;
+    await requireEnabled(source);
+    let receiver = await resolve(source);
+    if (!receiver && message.createIfNeeded === true) receiver = await createSidechat(source);
+    if (!receiver) throw new Error('无法确定分屏的另一侧。');
+    mark('target');
     let target = await chrome.tabs.get(receiver.id);
     if (source.id === target.id || target.windowId !== source.windowId) throw new Error('接收页无效，请重新选择。');
     const metadata = (await chrome.storage.session.get(nameKey(target.id)))[nameKey(target.id)];
     if (metadata) {
-      await waitForComposer(target.id);
+      await waitForComposer(target.id, source);
+      await requireEnabled(source);
       await chrome.tabs.sendMessage(target.id, { type: 'SIDECHAT_CONFIG', sidechat: metadata });
     } else await connectPage(target.id).catch(() => { throw new Error('内容已复制，但右侧未能自动连接。请直接在那里粘贴，或检查扩展的网站访问权限。'); });
-    if (key((await chrome.tabs.get(source.id)).url) !== message.sourceUrl) throw new Error('主对话刚刚切换，侧聊已保留，请重新选择文字。');
-    target = await chrome.tabs.get(target.id);
+    const [current, peer] = await Promise.all([chrome.tabs.get(source.id), chrome.tabs.get(target.id)]);
+    if (key(current.url) !== message.sourceUrl) throw new Error('主对话已切换，请重新选择文字。');
+    if (!Number.isInteger(current.splitViewId) || current.splitViewId < 0 ||
+        current.splitViewId !== peer.splitViewId || current.windowId !== peer.windowId ||
+        !isChat(peer.url) || (isChat(target.url) && key(peer.url) !== key(target.url))) {
+      throw new Error('分屏已变化，请重新选择文字。');
+    }
+    target = peer;
+    await preferenceWrites;
+    const [from, to] = await Promise.all([prefs(current), prefs(target)]);
+    if (!from.enabled || !to.enabled) throw new Error('请先在' + (!from.enabled ? '当前' : '另一侧') + '对话启用 Sidechat。');
+    mark('ready');
     const result = await chrome.tabs.sendMessage(target.id, { type: 'PASTE_CONTEXT', text: message.text, expectedUrl: key(target.url) }).catch(() => { throw new Error('右侧刚刚发生变化，请重新复制；剪贴板中保留完整内容。'); });
     if (!result?.ok) throw new Error(result?.error || '右侧未确认填入，请手动粘贴剪贴板内容。');
+    mark('pasted');
+    if (Number.isSafeInteger(result.editorMs)) mark('editorMs', result.editorMs);
+    mark('characters', message.text.length);
+    for (const stage of ['read', 'focus', 'selection', 'insert', 'caret', 'verify']) {
+      const elapsed = result.editorStages?.[stage];
+      if (Number.isSafeInteger(elapsed) && elapsed >= 0) mark(stage + 'Ms', elapsed);
+    }
     // Keyboard input must go to the receiving pane, even when the copy began on the left.
+    if (!(await prefs(source)).enabled) return {};
     await chrome.tabs.update(target.id, { active: true });
     const focused = await chrome.tabs.sendMessage(target.id, { type: 'FOCUS_COMPOSER_END', expectedUrl: key(target.url) });
     if (!focused?.ok) throw new Error(focused?.error || '已填入右侧，请点击输入框继续输入。');
@@ -158,7 +234,25 @@ async function handle(message, sender) {
   throw new Error('未知请求。');
 }
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
-  handle(message, sender).then(result => respond({ ok: true, ...result })).catch(error => respond({ ok: false, error: error.message }));
+  const received = Date.now();
+  const timing = { at: received, explicit: message.createIfNeeded === true };
+  for (const field of ['started', 'sent']) {
+    const value = message[field];
+    if (Number.isSafeInteger(value) && value <= received && value >= received - 60000) {
+      timing[field] = value;
+    }
+  }
+  const mark = (stage, value = Date.now()) => { timing[stage] = value; };
+  handle(message, sender, mark)
+    .then(result => ({ ok: true, ...result }), error => ({ ok: false, error: error.message }))
+    .then(async result => {
+      if (message.type === 'TRANSFER' && sender.tab && isChat(sender.tab.url)) {
+        mark('finished');
+        timing.ok = result.ok;
+        await recordTiming(timing);
+      }
+      respond(result);
+    });
   return true;
 });
 chrome.runtime.onInstalled.addListener(() => { connectOpenPages().catch(() => {}); });
@@ -173,5 +267,5 @@ chrome.windows?.onFocusChanged?.addListener(windowId => {
     .catch(() => {});
 });
 chrome.tabs.onRemoved.addListener(tabId => {
-  chrome.storage.session.remove([pairKey(tabId), nameKey(tabId)]).catch(() => {});
+  chrome.storage.session.remove([nameKey(tabId), draftKey(tabId)]).catch(() => {});
 });

@@ -3,13 +3,21 @@
   if (globalThis.__sidechatCopyController?.version === version) return;
   globalThis.__sidechatCopyController?.dispose();
   document.querySelectorAll('#sidechat-bridge,[data-sidechat-native-action]').forEach(node => node.remove());
+  // A previous isolated world may have been unloaded while its toolbar was open.
+  document.querySelectorAll('[data-sidechat-replaced]').forEach(node => node.removeAttribute('data-sidechat-replaced'));
+  document.getElementById('sidechat-replacement-style')?.remove();
   const lifecycle = new AbortController();
-  const on = (target, name, listener, options = {}) => target.addEventListener(name, listener, { ...options, signal: lifecycle.signal });
+  let enabled = false, refreshId = 0, renameAttempt, replaced;
+  const replacementStyle = document.createElement('style');
+  replacementStyle.id = 'sidechat-replacement-style';
+  replacementStyle.textContent = '[data-sidechat-replaced]{display:none!important}';
+  const on = (target, name, listener, options = {}) => target.addEventListener(name, event => { if (enabled) listener(event); }, { ...options, signal: lifecycle.signal });
   const dom = SidechatDOM, core = SidechatCore;
-  let info = null, forcedCopy = null, handledCopy = false, toastTimer, fallbackTimer, nativeAction, menuObserver;
+  let info = null, toastTimer, fallbackTimer, nativeAction, menuObserver;
   let lastCapture = null, mounted = true, dismissed = false, pointerHeld = false, nativeMerged = false;
   let sidechat = null, sentDraft = null, nameTimer, titleObserver, naming = false, renameAttempts = 0, lastInteraction = 0;
   let promotionTimer;
+  let nativeToolbarPress = false, nativeToolbarRelease;
   const host = document.createElement('div'); host.id = 'sidechat-bridge';
   const shadow = host.attachShadow({ mode: 'open' });
   shadow.innerHTML = `<style>
@@ -18,17 +26,12 @@
     #copy{font:inherit;font-weight:400;cursor:pointer;background:transparent;color:inherit;border:0;border-radius:0;height:28px;padding:0 7px;white-space:nowrap}#copy:hover{background:var(--bg-primary-ghost-hover,#f5f5f5)}#copy:focus-visible{outline:2px solid #9a9a9a;outline-offset:-2px}
     #toast{position:fixed;z-index:2147483647;bottom:24px;left:50%;transform:translateX(-50%);max-width:min(85vw,560px);padding:10px 16px;background:#292929;color:#fff;border-radius:10px;box-shadow:0 3px 20px #0002;white-space:pre-wrap;font-size:12px;line-height:1.6}
     :host([data-dark]) #menu{background:#303030;color:#ececec;border-color:#4a4a4a}:host([data-dark]) #copy:hover{background:#3b3b3b}
-    </style><div id="menu" hidden><button id="copy" title="复制引用与前文到右侧原生输入框，由你发送">在侧边聊天中提问</button></div><div id="toast" hidden role="status" aria-live="polite"></div>`;
-  document.documentElement.append(host);
+    </style><div id="menu" hidden><button id="copy" title="用扩展创建或复用分屏，带上引用和前文，由你发送">Sidechat</button></div><div id="toast" hidden role="status" aria-live="polite"></div>`;
   const $ = id => shadow.getElementById(id);
   const controller = { version, dispose() {
     if (!mounted) return;
     mounted = false; lifecycle.abort();
-    menuObserver?.disconnect(); nativeAction?.remove(); host.remove();
-    dom.restoreSubscriptionPrompts();
-    titleObserver?.disconnect(); clearTimeout(nameTimer);
-    clearTimeout(promotionTimer);
-    clearTimeout(toastTimer); clearTimeout(fallbackTimer);
+    deactivate();
     try { chrome.runtime.onMessage.removeListener(onMessage); } catch {}
     if (globalThis.__sidechatCopyController === controller) delete globalThis.__sidechatCopyController;
   } };
@@ -44,6 +47,7 @@
     return result;
   };
   function toast(text) {
+    if (!enabled) return;
     $('toast').textContent = text; $('toast').hidden = false;
     clearTimeout(toastTimer); toastTimer = setTimeout(() => { $('toast').hidden = true; }, 6500);
   }
@@ -54,7 +58,55 @@
       if (isAlive()) { const retry = dom.dismissSubscriptionPrompts(); if (retry) queuePromotionDismissal(retry); }
     }, delay);
   }
-  async function refresh() { try { info = await call({ type: 'INFO' }); configureName(info.sidechat); } catch { info = null; } }
+  function deactivate() {
+    enabled = false;
+    menuObserver.disconnect();
+    renameAttempt?.abort();
+    titleObserver?.disconnect();
+    titleObserver = null;
+    sidechat = sentDraft = lastCapture = null;
+    clearTimeout(nameTimer); clearTimeout(promotionTimer); clearTimeout(toastTimer);
+    clearTimeout(fallbackTimer); clearTimeout(nativeToolbarRelease);
+    nameTimer = promotionTimer = null;
+    nativeToolbarPress = pointerHeld = nativeMerged = false;
+    hideMenu();
+    $('toast').hidden = true;
+    host.remove();
+    dom.restoreSubscriptionPrompts();
+  }
+  let currentPage = core.pageKey(location.href), draftSendTime = 0;
+  function routeChanged() {
+    if (core.pageKey(location.href) !== currentPage) refresh();
+  }
+  async function refresh() {
+    const pageUrl = core.pageKey(location.href);
+    let transition;
+    if (currentPage !== pageUrl) {
+      transition = { from: currentPage, sent: Date.now() - draftSendTime < 90000 };
+      currentPage = pageUrl;
+      draftSendTime = 0;
+      lastCapture = null;
+      hideMenu();
+    }
+    const id = ++refreshId;
+    let next;
+    try { next = await call({ type: 'INFO', pageUrl, transition }); } catch { isAlive(); return; }
+    if (!mounted || id !== refreshId) return;
+    const changed = !!transition || !enabled || info?.config.mode !== next.config.mode;
+    info = next;
+    if (!info.config.enabled) {
+      if (enabled) deactivate();
+      return;
+    }
+    if (!enabled) {
+      enabled = true;
+      document.documentElement.append(host);
+      observePage();
+      queuePromotionDismissal();
+    }
+    configureName(info.sidechat);
+    if (changed && !pointerHeld && !nativeToolbarPress) showMenu(false);
+  }
   function configureName(config) {
     sidechat = config;
     if (!sidechat) return;
@@ -76,7 +128,9 @@
       const firstUser = dom.entries().entries.find(entry => entry.role === 'user');
       const normalize = text => text.replace(/\s+/g, '');
       if (!sentDraft || Date.now() - sentDraft.at > 90000 || !/\/c\/[^/]+$/.test(location.pathname) || !firstUser || normalize(dom.text(firstUser.node)) !== normalize(sentDraft.text)) return;
-      sidechat = (await call({ type: 'SIDECHAT_BOUND', url })).sidechat;
+      const bound = await call({ type: 'SIDECHAT_BOUND', url });
+      if (!enabled || !sidechat) return;
+      sidechat = bound.sidechat;
       sentDraft = null;
     }
     if (url !== (sidechat.conversationUrl || sidechat.initialUrl)) return;
@@ -86,7 +140,7 @@
     if (document.querySelector('[role="menu"],[role="dialog"]')) return;
     naming = true; renameAttempts++;
     const before = document.activeElement, draft = dom.editor(), text = draft && dom.editorText(draft);
-    const attempt = new AbortController();
+    const attempt = renameAttempt = new AbortController();
     const cancel = event => { if (event.isTrusted) attempt.abort(); };
     for (const name of ['pointerdown', 'keydown']) document.addEventListener(name, cancel, { capture: true, signal: attempt.signal });
     const abort = () => attempt.abort(); lifecycle.signal.addEventListener('abort', abort, { once: true });
@@ -94,25 +148,31 @@
       if (await dom.renameConversation(sidechat.title, url, attempt.signal)) sidechat = (await call({ type: 'SIDECHAT_RENAMED', url })).sidechat;
       else if (!attempt.signal.aborted) toast('标签页已命名为 ' + sidechat.title + '。网页暂未提供可用的重命名入口，可在原生“更多”菜单中修改聊天名称。');
       if (!attempt.signal.aborted && before === draft && draft?.isConnected && dom.editorText(draft) === text) await dom.focusComposerEnd();
-    } finally { attempt.abort(); lifecycle.signal.removeEventListener('abort', abort); naming = false; }
+    } finally { attempt.abort(); renameAttempt = null; lifecycle.signal.removeEventListener('abort', abort); naming = false; }
   }
   function noteSend() {
-    if (!sidechat || sidechat.conversationUrl || core.pageKey(location.href) !== sidechat.initialUrl) return;
+    // Remember the gesture only, even for a paused new chat. A history click
+    // must not transfer that tab's unsaved preferences to another conversation.
+    if (!/\/c\/[^/]+\/?$/.test(location.pathname)) draftSendTime = Date.now();
+    if (!enabled || !sidechat || sidechat.conversationUrl || core.pageKey(location.href) !== sidechat.initialUrl) return;
     const node = dom.editor(), text = node && dom.editorText(node).trim();
     if (text) sentDraft = { text, at: Date.now() };
     queueName();
   }
-  on(document, 'click', event => {
+  document.addEventListener('click', event => {
     if (event.isTrusted && event.target.closest?.('button[data-testid="send-button"],button[aria-label="发送"],button[aria-label="Send prompt"]')) noteSend();
-  }, { capture: true });
-  on(document, 'keydown', event => {
+  }, { capture: true, signal: lifecycle.signal });
+  document.addEventListener('keydown', event => {
     if (!event.isTrusted) return;
     lastInteraction = Date.now();
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && (event.target === dom.editor() || dom.editor()?.contains(event.target))) noteSend();
-  }, { capture: true });
-  on(window, 'popstate', queueName);
+  }, { capture: true, signal: lifecycle.signal });
+  // Keep navigation detection alive when this conversation is turned off.
+  window.navigation?.addEventListener('currententrychange', routeChanged, { signal: lifecycle.signal });
+  window.addEventListener('popstate', routeChanged, { signal: lifecycle.signal });
+  window.addEventListener('pageshow', refresh, { signal: lifecycle.signal });
   function capture() {
-    if (!isAlive()) return null;
+    if (!enabled || !isAlive()) return null;
     const selection = window.getSelection();
     if (!selection || selection.isCollapsed) return null;
     const nearest = node => node?.nodeType === Node.ELEMENT_NODE ? node : node?.parentElement;
@@ -137,51 +197,59 @@
     if (endNode.nodeType === Node.ELEMENT_NODE && range.endOffset > 0) endNode = endNode.childNodes[range.endOffset - 1] || endNode;
     return { text, endNode, range: range.cloneRange(), rect, url: core.pageKey(location.href) };
   }
-  function bundle(remember = false) {
-    const selected = capture() || (remember && lastCapture?.url === core.pageKey(location.href) ? lastCapture : null);
+  function bundle() {
+    const selected = capture() || (lastCapture?.url === core.pageKey(location.href) ? lastCapture : null);
     if (!selected) throw new Error('请先选中主对话里的文字。');
     const result = core.buildTransfer({ ...dom.snapshot(selected, info?.config.limit ?? 6), title: document.title, url: selected.url });
     return { ...result, sourceUrl: selected.url };
   }
-  async function forward(data, copied = true) {
-    hideMenu();
-    try {
-      await call({ type: 'TRANSFER', text: data.text, sourceUrl: data.sourceUrl, createIfNeeded: data.createIfNeeded === true });
-    } catch (error) { toast((copied ? '内容已复制。' : '') + error.message); }
-  }
-  on(document, 'copy', event => {
-    if (!isAlive()) return;
-    if (!forcedCopy && (!info?.config.autoCopy || info.role === 'receiver')) return;
-    let data;
-    try { data = forcedCopy || bundle(); }
-    catch (error) { if (capture()) toast('本次保持普通复制：' + error.message); return; }
-    if (!event.clipboardData) return;
-    event.clipboardData.setData('text/plain', data.text);
-    event.preventDefault(); handledCopy = true;
-    forward(data);
-  });
   on($('menu'), 'mousedown', event => event.preventDefault());
   async function clickCopy(event) {
-    event?.stopPropagation();
+    if (!event.isTrusted || !enabled || !isAlive()) return;
+    event.stopPropagation();
+    const started = Date.now();
     let data;
-    try { data = bundle(true); } catch (error) { toast(error.message); return; }
-    data.createIfNeeded = true;
-    forcedCopy = data; handledCopy = false;
-    try { document.execCommand('copy'); } catch {}
-    forcedCopy = null;
-    if (handledCopy) return;
-    // The relay can still fill the target if this browser denies clipboard writing.
+    try { data = bundle(); } catch (error) { toast(error.message); return; }
+    // Only this explicit action writes a backup. Never intercept ordinary copy
+    // or wait for a clipboard permission prompt before filling the other pane.
     let copied = false;
-    // Clipboard permission/UI can stall independently of the native composer.
-    // Start the transfer immediately; copying remains a best-effort fallback.
-    const writing = navigator.clipboard.writeText(data.text).then(() => { copied = true; }).catch(() => {});
-    forward(data, copied);
-    await writing;
+    try {
+      navigator.clipboard?.writeText(data.text).then(() => { copied = true; }).catch(() => {});
+    } catch {}
+    if (capture()) window.getSelection().removeAllRanges();
+    lastCapture = null;
+    hideMenu();
+    try {
+      await call({ type: 'TRANSFER', text: data.text, sourceUrl: data.sourceUrl,
+        createIfNeeded: true, started, sent: Date.now() });
+    } catch (error) { toast((copied ? '内容已复制。' : '') + error.message); }
   }
   on($('copy'), 'click', clickCopy);
+  const officialSideLabel = /^(?:在(?:侧边聊天|側邊聊天|側邊對話|侧聊|側聊)中(?:提问|提問|询问|詢問)|Ask in (?:a )?side chat)$/i;
+  function officialSideAction(toolbar) {
+    // Only a sibling of Ask in the selection toolbar, never a Work summary card.
+    return [...toolbar.children].find(node => node !== nativeAction &&
+      node.matches('button,[role="button"]') && !node.matches('[hidden],[aria-hidden="true"]') &&
+      [node.textContent, node.getAttribute('aria-label'), node.title].some(label =>
+        officialSideLabel.test(label?.trim().replace(/\s+/g, ' ') || '')));
+  }
+  function replaceAction(button) {
+    if (replaced === button && (!button || button.hasAttribute('data-sidechat-replaced') && replacementStyle.isConnected)) return;
+    replaced?.removeAttribute('data-sidechat-replaced');
+    replaced = button;
+    if (button) {
+      if (!replacementStyle.isConnected) document.head.append(replacementStyle);
+      button.setAttribute('data-sidechat-replaced', '');
+    } else replacementStyle.remove();
+  }
+  function detachAction() {
+    nativeAction?.remove();
+    replaceAction(null);
+  }
   function hideMenu() {
+    if (nativeToolbarPress) return;
     dismissed = true; clearTimeout(fallbackTimer);
-    $('menu').hidden = true; if (nativeAction) nativeAction.hidden = true;
+    $('menu').hidden = true; detachAction();
   }
   function syncMenuTheme(selected) {
     // Rendered colors also cover themes applied without ChatGPT's `dark` class.
@@ -200,34 +268,48 @@
     host.toggleAttribute('data-dark', lightText || getComputedStyle(document.documentElement).colorScheme === 'dark' || document.documentElement.classList.contains('dark'));
   }
   function placeMenu(selected, allowFallback = false) {
-    if (!mounted || dismissed || pointerHeld) return;
+    if (!enabled || !mounted || dismissed || pointerHeld || nativeToolbarPress) return;
     const askLabel = /^(?:向\s*ChatGPT\s*提问|(?:询问|詢問)\s*ChatGPT|Ask\s*ChatGPT)$/i;
-    const native = [...document.querySelectorAll('button,[role="button"]')].find(button =>
+    const isAsk = button =>
       !button.hasAttribute('data-sidechat-native-action') &&
       !button.closest('form,nav,header,footer,[contenteditable="true"],[aria-hidden="true"]') &&
       [button.getAttribute('aria-label'), button.textContent].some(label => askLabel.test(label?.trim() || '')) &&
-      button.getClientRects().length && getComputedStyle(button).visibility === 'visible');
+      button.getClientRects().length && getComputedStyle(button).visibility === 'visible';
+    const native = [...document.querySelectorAll('[data-selection-shortcut]')].find(isAsk) ||
+      [...document.querySelectorAll('button,[role="button"]')].find(isAsk);
     if (native?.parentElement) {
       if (!nativeAction) {
         nativeAction = document.createElement('button'); nativeAction.type = 'button';
         nativeAction.setAttribute('data-sidechat-native-action', '');
-        nativeAction.textContent = '在侧边聊天中提问';
-        nativeAction.title = '复制引用与前文到右侧原生输入框，由你发送';
+        nativeAction.textContent = 'Sidechat';
+        nativeAction.title = '用扩展创建或复用分屏，带上引用和前文，由你发送';
         on(nativeAction, 'pointerdown', event => { event.preventDefault(); event.stopPropagation(); });
         on(nativeAction, 'mousedown', event => { event.preventDefault(); event.stopPropagation(); });
         on(nativeAction, 'click', clickCopy);
       }
-      if (nativeAction.parentElement !== native.parentElement) {
+      const toolbar = native.parentElement;
+      const official = info.config.mode === 'replace' ? officialSideAction(toolbar) : null;
+      // Put our own button in the same slot so both adjacent dividers stay native.
+      replaceAction(official || null);
+      if (nativeAction.parentElement !== toolbar) {
         nativeAction.className = native.className;
         const style = getComputedStyle(native);
-        Object.assign(nativeAction.style, { font: style.font, height: style.height, fontWeight: '400', borderInlineStart: '1px solid ' + getComputedStyle(native.parentElement).borderColor, paddingInline: '8px' });
-        native.parentElement.append(nativeAction);
+        Object.assign(nativeAction.style, { font: style.font, height: style.height, fontWeight: '400', paddingInline: '8px' });
+      }
+      if (nativeAction.parentElement !== toolbar || nativeAction.nextElementSibling !== (official || null)) {
+        toolbar.insertBefore(nativeAction, official || null);
       }
       nativeMerged = true;
-      nativeAction.hidden = false; $('menu').hidden = true;
+      // Appending the action reveals ChatGPT's last:hidden divider.
+      const previous = nativeAction.previousElementSibling;
+      const hasDivider = previous && !previous.matches('button,[role="button"]') &&
+        previous.getBoundingClientRect().width === 1;
+      const border = hasDivider || !previous ? '' : '1px solid ' + getComputedStyle(native.parentElement).borderColor;
+      if (nativeAction.style.borderInlineStart !== border) nativeAction.style.borderInlineStart = border;
+      $('menu').hidden = true;
       return;
     }
-    if (nativeAction) nativeAction.hidden = true;
+    detachAction();
     // A native toolbar closing must not turn into a standalone fallback for its old selection.
     if (nativeMerged || (!allowFallback && $('menu').hidden)) { $('menu').hidden = true; return; }
     syncMenuTheme(selected);
@@ -238,8 +320,8 @@
     const below = selected.rect.bottom + 7;
     menu.style.top = Math.max(6, below + height + 6 <= innerHeight ? below : selected.rect.top - height - 7) + 'px';
   }
-  function showMenu() {
-    if (pointerHeld) return;
+  function showMenu(updateInfo = true) {
+    if (pointerHeld || nativeToolbarPress) return;
     const selected = capture();
     if (!selected) { hideMenu(); return; }
     const a = selected.range, b = lastCapture?.range;
@@ -249,21 +331,47 @@
     placeMenu(selected);
     clearTimeout(fallbackTimer);
     if (!nativeMerged) fallbackTimer = setTimeout(() => { const current = capture(); if (current) placeMenu(current, true); }, 120);
-    refresh();
+    if (updateInfo) refresh();
   }
   on(document, 'pointerdown', event => {
-    if (!event.composedPath().includes(host) && !event.composedPath().includes(nativeAction)) { pointerHeld = true; hideMenu(); }
+    const path = event.composedPath();
+    clearTimeout(nativeToolbarRelease);
+    nativeToolbarPress = !!nativeAction?.parentElement &&
+      path.includes(nativeAction.parentElement) && !path.includes(nativeAction);
+    if (nativeToolbarPress) return;
+    if (!path.includes(host) && !path.includes(nativeAction)) { pointerHeld = true; hideMenu(); }
   }, { capture: true });
-  on(document, 'pointercancel', () => { pointerHeld = false; hideMenu(); });
+  on(document, 'pointerup', () => {
+    if (!nativeToolbarPress) return;
+    // Keep the toolbar's width stable until the browser dispatches click.
+    nativeToolbarRelease = setTimeout(() => {
+      nativeToolbarPress = false;
+      pointerHeld = false;
+      showMenu();
+    }, 0);
+  }, { capture: true });
+  on(document, 'pointercancel', () => {
+    clearTimeout(nativeToolbarRelease);
+    nativeToolbarPress = false;
+    pointerHeld = false;
+    hideMenu();
+  });
   on(document, 'mouseup', event => { pointerHeld = false; if (!event.composedPath().includes(host) && !event.composedPath().includes(nativeAction)) showMenu(); });
   on(document, 'keyup', event => { if (event.key === 'Escape') hideMenu(); else if (event.key === 'Shift' || event.shiftKey) showMenu(); });
   on(document, 'selectionchange', () => {
     if (!capture()) { hideMenu(); return; }
     if (!pointerHeld) showMenu();
   });
-  on(document, 'scroll', event => { if (!event.composedPath().includes(host)) hideMenu(); }, { capture: true });
-  on(window, 'resize', hideMenu);
-  on(window, 'focus', refresh);
+  function onLayoutChange(event) {
+    // ChatGPT owns the merged toolbar's position and lifetime. Only the
+    // standalone fallback uses fixed coordinates that can become stale.
+    if (dismissed || event.composedPath().includes(host)) return;
+    clearTimeout(fallbackTimer);
+    $('menu').hidden = true;
+  }
+  on(document, 'scroll', onLayoutChange, { capture: true });
+  on(window, 'resize', onLayoutChange);
+  window.addEventListener('focus', refresh, { signal: lifecycle.signal });
   menuObserver = new MutationObserver(records => {
     if (!isAlive()) return;
     if (records.every(record => record.target === nativeAction || host.contains(record.target))) return;
@@ -276,17 +384,30 @@
       placeMenu(selected);
     } else if (!selected) hideMenu();
   });
-  menuObserver.observe(document.body, { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'role', 'data-state', 'aria-hidden', 'aria-label', 'data-sidechat-promotion-hidden'] });
-  menuObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style', 'data-theme'] });
+  function observePage() {
+    menuObserver.observe(document.body, { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ['class', 'style', 'hidden', 'role', 'data-state', 'aria-hidden', 'aria-label', 'data-sidechat-promotion-hidden'] });
+    menuObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style', 'data-theme'] });
+  }
   function onMessage(message, sender, respond) {
     if (message.type === 'SIDEBRIDGE_PING') { respond({ ok: true, version, editorReady: !!dom.editor() }); return; }
+    if (message.type === 'PREFS_CHANGED') {
+      refresh().then(() => respond({ ok: true }));
+      return true;
+    }
+    if (info?.config.enabled === false) { respond({ ok: false, error: 'Sidechat 已暂停。' }); return; }
     if (message.type === 'SIDECHAT_CONFIG') { configureName(message.sidechat); respond({ ok: true }); return; }
-    if (message.type === 'PREFS_CHANGED') { refresh(); hideMenu(); respond({ ok: true }); }
     if (message.type === 'PASTE_CONTEXT') {
       try {
         if (core.pageKey(location.href) !== message.expectedUrl) throw new Error('接收页刚刚切换，请重新复制。');
-        const result = dom.pasteContext(message.text);
-        respond({ ok: true, ...result });
+        const started = performance.now();
+        const editorStages = {};
+        let previous = started;
+        const result = dom.pasteContext(message.text, stage => {
+          const now = performance.now();
+          editorStages[stage] = Math.round(now - previous);
+          previous = now;
+        });
+        respond({ ok: true, ...result, editorMs: Math.round(performance.now() - started), editorStages });
       } catch (error) { respond({ ok: false, error: error.message }); }
     }
     if (message.type === 'FOCUS_COMPOSER_END') {
@@ -296,6 +417,5 @@
     }
   }
   chrome.runtime.onMessage.addListener(onMessage);
-  queuePromotionDismissal();
   refresh();
 })();

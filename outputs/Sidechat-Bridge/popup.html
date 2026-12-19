@@ -1,8 +1,59 @@
-<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>ChatGPT Sidechat</title><link rel="stylesheet" href="popup.css"></head><body>
-<header class="brand"><img src="icons/icon48.png" width="32" height="32" alt=""><h1>ChatGPT Sidechat</h1></header><p>两边都使用原生 ChatGPT。扩展只整理上下文并填入输入框，由你发送。</p>
-<label for="receiver">右侧接收页</label><select id="receiver"><option value="">自动识别当前分屏</option></select>
-<label for="scope">携带的前文</label><select id="scope"><option value="6">最近 6 条已加载消息</option><option value="20">最近 20 条已加载消息</option><option value="0">全部已加载消息</option></select>
-<label class="check"><input type="checkbox" id="auto" checked> ⌘C / Ctrl+C 时自动带前文并填到右侧</label>
-<p class="small">关闭此项后，普通复制保持原样；仍可点击选区菜单中的「在侧边聊天中提问」。还没有接收页时，点击该菜单项会自动新建原生分屏侧聊；已有分屏会继续使用。识别不对时请手动选定。</p>
-<button id="save">保存设置</button><div id="status" role="status"></div><p class="small" id="version"></p>
-<script src="popup.js"></script></body></html>
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="light dark">
+  <title>ChatGPT Sidechat 设置</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="brand">
+    <div>
+      <h1 lang="en">Sidechat</h1>
+      <p id="conversation" dir="auto"></p>
+    </div>
+    <img src="icons/icon128.png" alt="" width="56" height="56">
+  </header>
+
+  <main>
+    <form id="settings">
+      <div class="master">
+        <label class="switch-row" hidden>
+          <span class="field-title">在此对话启用</span>
+          <input id="enabled" type="checkbox" role="switch" aria-describedby="status" disabled>
+          <span class="switch-track" aria-hidden="true"></span>
+        </label>
+        <p id="status" role="status"></p>
+      </div>
+      <fieldset id="controls" disabled hidden>
+        <fieldset class="field">
+          <legend class="field-title">侧聊入口</legend>
+          <div class="segments modes">
+            <label><input type="radio" name="mode" value="both" checked><span>与官方共存</span></label>
+            <label><input type="radio" name="mode" value="replace"><span>仅扩展</span></label>
+          </div>
+        </fieldset>
+
+        <fieldset class="field">
+          <legend class="field-title">携带前文</legend>
+          <div class="segments">
+            <label><input type="radio" name="scope" value="3"><span>3 条</span></label>
+            <label><input type="radio" name="scope" value="6" checked><span>6 条</span></label>
+            <label><input type="radio" name="scope" value="20"><span>20 条</span></label>
+            <label><input type="radio" name="scope" value="0"><span>全部</span></label>
+          </div>
+        </fieldset>
+      </fieldset>
+    </form>
+
+    <footer>
+      <details id="timing">
+        <summary><span class="clock" aria-hidden="true"></span>传输记录</summary>
+        <div id="timing-log"></div>
+        <span id="version"></span>
+      </details>
+    </footer>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -80,9 +80,24 @@
     const messages = chosen.map(item => ({ role: item.role, text: text(item.node) }));
     return { messages, endIndex: Number.isInteger(endIndex) ? messages.length - 1 : undefined, limit, selection: capture?.text || '', mode: found.mode };
   }
+  // CodeMirror in an answer is also a visible role=textbox. Only accept
+  // native prompt identifiers or the id-less ProseMirror in the chat form.
+  const composerSelector = '#prompt-textarea,[data-testid="prompt-textarea"],form .ProseMirror[role="textbox"][contenteditable="true"]';
+  const outsideComposer = [
+    '#sidechat-bridge,nav,aside,header,[role="dialog"],[role="search"]',
+    'article,[data-message-author-role],[data-chatgpt-search-unit-key],[data-talvt-turn-state]', TURN,
+    'pre,code,.cm-editor,.cm-content,.monaco-editor',
+    '[hidden],[inert],[aria-hidden="true"],[aria-disabled="true"],[aria-readonly="true"]'
+  ].join(',');
   function editor() {
-    return [...document.querySelectorAll('#prompt-textarea,textarea[data-testid="prompt-textarea"],main [contenteditable="true"][role="textbox"],textarea[placeholder]')]
-      .find(node => !node.closest('#sidechat-bridge') && node.getClientRects().length && (node.isContentEditable || node.tagName === 'TEXTAREA'));
+    const candidates = [...document.querySelectorAll(composerSelector)].filter(node => {
+      if (node.closest(outsideComposer)) return false;
+      if (node.tagName === 'TEXTAREA' ? node.readOnly || node.matches(':disabled') : !node.isContentEditable) return false;
+      const box = node.getBoundingClientRect();
+      return box.width > 0 && box.height > 0 && getComputedStyle(node).visibility === 'visible';
+    });
+    // During transitions two forms can coexist. Never guess which one to edit.
+    return candidates.length === 1 ? candidates[0] : null;
   }
   const editorText = node => node.tagName === 'TEXTAREA' ? node.value : node.innerText;
   function positionAtEnd(node) {
@@ -124,10 +139,22 @@
       if (node.isConnected && !interrupted && document.activeElement === node && editorText(node) === initial) positionAtEnd(node);
     } finally { interaction.abort(); }
   }
-  function pasteContext(value) {
+  function inlineTextHTML(value) {
+    // Build escaped paragraphs before inserting, including trailing blank lines.
+    const html = document.createElement('div');
+    for (const line of value.split(/\r\n|\r|\n/)) {
+      const paragraph = document.createElement('p');
+      paragraph.style.whiteSpace = 'pre-wrap';
+      if (line) paragraph.textContent = line;
+      else paragraph.append(document.createElement('br'));
+      html.append(paragraph);
+    }
+    return html.innerHTML;
+  }
+  function pasteContext(value, mark = () => {}) {
     if (document.querySelector('[data-testid="stop-button"],button[aria-label="Stop generating"],button[aria-label="停止生成"]')) throw new Error('右侧正在生成回答，请等完成后再粘贴。');
     const node = editor();
-    if (!node) throw new Error('未找到右侧原生输入框，请刷新右侧网页，或直接粘贴剪贴板内容。');
+    if (!node) throw new Error('无法确定右侧聊天输入框，已停止自动填入。');
     const current = editorText(node);
     const normalize = input => input.replace(/\r\n/g, '\n').replace(/\n+/g, '\n').trim();
     if (current.includes(SidechatCore.MARKER)) {
@@ -135,19 +162,39 @@
       throw new Error('右侧已有待发送的上下文。请先发送或自行清空；本次内容仍在剪贴板。');
     }
     const desired = value + current;
+    mark('read');
     node.focus();
+    // Focus handlers can replace the composer or redirect the browser edit.
+    if (document.activeElement !== node || editor() !== node || editorText(node) !== current) {
+      throw new Error('右侧输入框刚刚变化，请检查草稿。');
+    }
+    mark('focus');
     if (node.tagName === 'TEXTAREA') {
+      mark('selection');
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(node, desired);
       node.dispatchEvent(new Event('input', { bubbles: true }));
+      mark('insert');
       node.setSelectionRange(desired.length, desired.length);
     } else {
       const range = document.createRange(); range.selectNodeContents(node); range.collapse(true);
       const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range);
-      if (!document.execCommand('insertText', false, value)) throw new Error('右侧编辑器未接受自动粘贴，请手动粘贴剪贴板内容。');
+      mark('selection');
+      // One browser edit preserves undo and avoids ChatGPT's paste-to-file handler.
+      const inserted = document.execCommand('insertHTML', false, inlineTextHTML(value));
+      if (!node.isConnected) throw new Error('右侧输入框刚刚变化，请检查草稿。');
+      if (!inserted && editorText(node) === current &&
+          (document.activeElement !== node || editor() !== node ||
+           !node.contains(selection.anchorNode) || !node.contains(selection.focusNode) ||
+           !document.execCommand('insertText', false, value))) {
+        throw new Error('右侧编辑器未接受自动填入，请手动粘贴剪贴板内容。');
+      }
+      mark('insert');
       const end = document.createRange(); end.selectNodeContents(node); end.collapse(false);
       selection.removeAllRanges(); selection.addRange(end);
     }
+    mark('caret');
     if (normalize(editorText(node)) !== normalize(desired)) throw new Error('无法确认完整填入，请检查右侧草稿；剪贴板中保留完整内容。');
+    mark('verify');
     return { alreadyPresent: false };
   }
   const generating = () => !!document.querySelector('[data-testid="stop-button"],button[aria-label="Stop generating"],button[aria-label="停止生成"]');

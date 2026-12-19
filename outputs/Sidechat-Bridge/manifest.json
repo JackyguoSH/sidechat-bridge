@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "ChatGPT Sidechat",
-  "version": "0.5.11",
-  "description": "复制 ChatGPT 正文时附带引用、前文与提示词，并填入右侧原生 ChatGPT 输入框，由你发送。",
+  "version": "0.7.2",
+  "description": "选中 ChatGPT 回复，在同一分屏继续追问。可与官方侧聊共存、替换选区入口或暂停扩展。",
   "minimum_chrome_version": "112",
   "permissions": [
     "storage",
